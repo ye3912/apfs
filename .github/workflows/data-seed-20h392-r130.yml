@@ -1,16 +1,16 @@
-name: APFS Data seed (20H392, two slots)
+name: APFS Data seed (20H392, 1536 MiB)
 
 on:
   workflow_dispatch:
   push:
-    branches: [codex/ios16-data-20h392-r130]
+    branches: [codex/ios16-data-20h392-r183]
     paths: [scripts/apfs_seed_slots.py, scripts/build_data_seed_20h392_r130.py, scripts/expected-var-20H392.json, .github/workflows/data-seed-20h392-r130.yml]
 
 permissions:
   contents: read
 
 concurrency:
-  group: apfs-data-seed-20H392-r130
+  group: apfs-data-seed-20H392-r183
   cancel-in-progress: false
 
 jobs:
@@ -45,7 +45,7 @@ jobs:
       - name: Upload the generated Data seed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: apfs-data-20H392-r130
+          name: apfs-data-20H392-r183
           path: |
             output/data-20H392.dbr
             output/seed.json

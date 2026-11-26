@@ -19,7 +19,7 @@ import zipfile
 from apfs_seed_slots import inspect_slots
 
 LAUNCHD = '12370e5ee35bf28ae479b6c4b4455f4f4693ab803e37c5eb3032537c18cac61c'
-LOGICAL = 768 * 1024**2
+LOGICAL = 1536 * 1024**2
 
 
 def sha(path):
@@ -174,7 +174,7 @@ def main():
             raise ValueError('Original launchd pin mismatch')
         source = os_mount / 'private/var'
         validate_tree(source, expected)
-        run('hdiutil', 'create', '-size', '768m', '-layout', 'NONE', '-fs', 'APFS',
+        run('hdiutil', 'create', '-size', '1536m', '-layout', 'NONE', '-fs', 'APFS',
             '-volname', 'OwnerData', '-type', 'UDTO', raw)
         data_device, volume = attach(raw, out / 'data-mount', False)
         try:
@@ -201,7 +201,7 @@ def main():
             raw_image.seek(offset)
             return raw_image.read(length)
         slots = inspect_slots(read, LOGICAL)
-    if (slots['max_volumes'], slots['occupied_volumes'], slots['free_volume_slots']) != (2, 1, 1):
+    if slots['occupied_volumes'] != 1 or slots['free_volume_slots'] < 1:
         raise ValueError('Expected one occupied and one available volume slot')
     original_sha256 = sha(raw)
     proof = prove_new_volume(raw, out, volume_uuid)
