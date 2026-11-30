@@ -91,6 +91,12 @@ jobs:
               p.write_text(data.replace(old, new))
 
           replace_once('scripts/build-turnip-darwin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
+          replace_once(
+              'scripts/build-turnip-darwin.py',
+              "''.join('%s = %r\\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
+              "                                                    'objc_link_args'))",
+              "''.join('%s = %r\\n' % (k, flags + (['-D_DARWIN_C_SOURCE'] if 'link' not in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args', 'objc_link_args'))",
+          )
           replace_once('scripts/build-adreno-metal-bridge.py', "IPHONEOS_DEPLOYMENT_TARGET='17.0'", "IPHONEOS_DEPLOYMENT_TARGET='16.0'")
           replace_once('scripts/build-adreno-metal-plugin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
           replace_once('scripts/build-adreno-metal-plugin.py', "MinimumOSVersion='17.0'", "MinimumOSVersion='16.0'")
@@ -124,6 +130,7 @@ jobs:
             unixnu/build/mesa-tu-ios/meson-logs/meson-log.txt
             unixnu/build/adreno-metal-bridge/build-ios.log
           if-no-files-found: ignore
+          include-hidden-files: true
           retention-days: 2
 
   data-seed-20h392-gpu:
