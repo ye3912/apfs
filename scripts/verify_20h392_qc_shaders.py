@@ -168,8 +168,8 @@ def main():
         metallib = work / 'default.metallib'
         fetch_20h392_qc_metallib(unixnu, metallib)
 
-        vdesc = work / 'vertex_descriptor.json'
-        vdesc.write_text(json.dumps({
+        vdesc_spc = work / 'vertex_descriptor_spc.json'
+        vdesc_spc.write_text(json.dumps({
             'layouts': {
                 '0': {'stride': 48, 'step_function': 'PerVertex', 'step_rate': 1},
             },
@@ -181,18 +181,31 @@ def main():
                 '4': {'format': 'Float', 'offset': 40, 'buffer_index': 0},
             },
         }))
+        vdesc_std = work / 'vertex_descriptor_std.json'
+        vdesc_std.write_text(json.dumps({
+            'layouts': {
+                '0': {'stride': 32, 'step_function': 'PerVertex', 'step_rate': 1},
+            },
+            'attributes': {
+                '0': {'format': 'Float4', 'offset': 0, 'buffer_index': 0},
+                '1': {'format': 'Float2', 'offset': 16, 'buffer_index': 0},
+                '3': {'format': 'Half4', 'offset': 24, 'buffer_index': 0},
+            },
+        }))
 
         cases = [
             (
                 'spc_cph_solid_uchar3',
                 'fixed_vert_lph_spc',
                 'fixed_frag_lph_cph',
+                vdesc_spc,
                 base_frag_constants(),
             ),
             (
                 'spc_cph_textured_uchar3',
                 'fixed_vert_lph_spc',
                 'fixed_frag_lph_cph',
+                vdesc_spc,
                 base_frag_constants(
                     fc_image_count=('uchar', '1'),
                     fc_has_image_0A=('bool', 'true'),
@@ -201,7 +214,7 @@ def main():
                     fc_plane_count0=('uchar', '1'),
                     fc_texcoord_count0=('uchar', '1'),
                     fc_color_inputs0=('uchar', '1'),
-                    fc_color_opcodes0=('uchar3', '1,0,0'),
+                    fc_color_opcodes0=('uchar3', '0,0,0'),
                     fc_filter0=('uchar', '1'),
                     fc_texture_function=('uchar', '1'),
                     fc_blend_function=('uchar', '1'),
@@ -211,6 +224,7 @@ def main():
                 'spc_cpf_textured_uchar3',
                 'fixed_vert_lph_spc',
                 'fixed_frag_lph_cpf',
+                vdesc_spc,
                 base_frag_constants(
                     fc_image_count=('uchar', '1'),
                     fc_has_image_0A=('bool', 'true'),
@@ -219,7 +233,7 @@ def main():
                     fc_plane_count0=('uchar', '1'),
                     fc_texcoord_count0=('uchar', '1'),
                     fc_color_inputs0=('uchar', '1'),
-                    fc_color_opcodes0=('uchar3', '1,0,0'),
+                    fc_color_opcodes0=('uchar3', '0,0,0'),
                     fc_filter0=('uchar', '1'),
                     fc_texture_function=('uchar', '1'),
                     fc_blend_function=('uchar', '1'),
@@ -229,6 +243,7 @@ def main():
                 'gen_cph_generic',
                 'fixed_vert_lph_gen',
                 'fixed_frag_lph_cph',
+                None,
                 base_frag_constants(
                     fc_generic=('bool', 'true'),
                     fc_base_color=('bool', 'true'),
@@ -239,11 +254,12 @@ def main():
                 'std_vert0_upsample',
                 'std_vert0_lph',
                 'upsample_frag_lph',
+                vdesc_std,
                 [],
             ),
         ]
 
-        for label, vert, frag, cargs in cases:
+        for label, vert, frag, vdesc_path, cargs in cases:
             out_spv = work / f'{label}.spv'
             cmd = [
                 str(cli), str(metallib), str(out_spv),
@@ -253,7 +269,8 @@ def main():
                 '--color-format', '0:BGRA8Unorm',
                 '--timeout-ms', '60000',
             ]
-            cmd.extend(['--vertex-descriptor', str(vdesc)])
+            if vdesc_path is not None:
+                cmd.extend(['--vertex-descriptor', str(vdesc_path)])
             cmd.extend(cargs)
             print(f'Testing {label}: {vert} + {frag} ...', flush=True)
             res = subprocess.run(cmd, capture_output=True, text=True)

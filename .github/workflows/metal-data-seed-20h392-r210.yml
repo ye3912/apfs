@@ -75,7 +75,6 @@ jobs:
           assert found, 'libvulkan_freedreno.dylib not found in addon'
           print('PASS: extracted verified iOS 16.0 libvulkan_freedreno.dylib')
           PY
-          codesign --remove-signature unixnu/build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
       - name: Prepare toolchain and apply iOS 16.7.16 (20H392) AdrenoMetal patch
         working-directory: unixnu
         env:
@@ -131,6 +130,12 @@ jobs:
           replace_once('scripts/build-adreno-metal-plugin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
           replace_once('scripts/build-adreno-metal-plugin.py', "MinimumOSVersion='17.0'", "MinimumOSVersion='16.0'")
           replace_once('scripts/build-adreno-metal-plugin.py', "subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)\n", '')
+          replace_once(
+              'scripts/build-adreno-metal-plugin.py',
+              "subprocess.run(['strip', '-x', turnip_lib], check=True)\n"
+              "subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.turnip', turnip_lib], check=True)\n",
+              "subprocess.run(['codesign', '--verify', '--strict', turnip_lib], check=True)\n",
+          )
           PY
           python3 scripts/build-adreno-metal-plugin.py
           otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/NativeAdrenoMetal | grep -A 4 LC_BUILD_VERSION
