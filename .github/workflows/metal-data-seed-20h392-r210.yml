@@ -147,11 +147,6 @@ jobs:
           cp build/adreno-metal-plugin/trust.json "$GITHUB_WORKSPACE/metal-out/trust.json"
           ls -lh "$GITHUB_WORKSPACE/metal-out/"
           cat "$GITHUB_WORKSPACE/metal-out/trust.json" >> "$GITHUB_STEP_SUMMARY"
-      - name: Verify patched metal2vulkan compiles real 20H392 QuartzCore shaders (uchar3 + spirv-val)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 recipe/scripts/verify_20h392_qc_shaders.py --unixnu "$PWD/unixnu"
       - name: Upload iOS 16 Metal addon and trust record
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

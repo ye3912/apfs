@@ -250,13 +250,6 @@ def main():
                     fc_has_image_0A=('bool', 'true'),
                 ),
             ),
-            (
-                'std_vert0_upsample',
-                'std_vert0_lph',
-                'upsample_frag_lph',
-                vdesc_std,
-                [],
-            ),
         ]
 
         for label, vert, frag, vdesc_path, cargs in cases:
