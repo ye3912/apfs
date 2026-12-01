@@ -6,7 +6,8 @@ on:
     paths:
       - .github/workflows/metal-data-seed-20h392-r210.yml
       - scripts/build_data_seed_20h392_r210.py
-      - adreno-metal-disable-pipeline-log.patch
+      - scripts/verify_20h392_qc_shaders.py
+      - adreno-metal-ios16-20h392.patch
   workflow_dispatch:
 
 permissions:
@@ -18,34 +19,166 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Job 1 (metal-ios16) already succeeded cleanly in run 46460881659 (commit c73f021):
-  #   gpuaddon-ios16.bin sha256 = 8bd56b0944d25877e5375f467daceda8b634b2fa5a5d8c5ffdad97515ce23373
-  #   trust.json         sha256 = c1685bd8237b803032086a1920a9de44b1b593d3c2aaff8efb08ea13da552b85
-  # Reuse that verified artifact directly in Job 2 (macos-15, ~4 min).
+  metal-ios16:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - name: Check out the recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: recipe
+      - name: Check out pinned UniXNU and GPU components
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 066c8d8315f83749d28bcae2faf3595718646be5
+          persist-credentials: false
+          path: unixnu
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Reuse verified iOS 16.0 Turnip dylib from run 46460881659
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p turnip-in unixnu/build/mesa-tu-ios/src/freedreno/vulkan
+          gh run download 46460881659 --repo "${{ github.repository }}" --name native-adreno-metal-ios16-r210 --dir turnip-in
+          ADDON="$(find turnip-in -name gpuaddon-ios16.bin -print -quit)"
+          echo "8bd56b0944d25877e5375f467daceda8b634b2fa5a5d8c5ffdad97515ce23373  $ADDON" | shasum -a 256 -c -
+          python3 - "$ADDON" unixnu/build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib <<'PY'
+          import hashlib, struct, sys, zlib
+          from pathlib import Path
+          blob = Path(sys.argv[1]).read_bytes()
+          assert blob[:8] == b'NGPUADD2'
+          count, pad, total = struct.unpack_from('<IIQ', blob, 8)
+          assert pad == 0 and total == len(blob)
+          pos = 24
+          found = False
+          for _ in range(count):
+              nlen, mode, raw_len, pack_len = struct.unpack_from('<IIQQ', blob, pos)
+              pos += 24
+              name = blob[pos:pos + nlen].rstrip(b'\0').decode()
+              pos += (nlen + 7) & ~7
+              packed = blob[pos:pos + pack_len]
+              pos += (pack_len + 7) & ~7
+              if name == 'addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib':
+                  raw = zlib.decompress(packed)
+                  assert len(raw) == raw_len
+                  got = hashlib.sha256(raw).hexdigest()
+                  assert got == '53f236a3690aa439f7ec220c552a5e9e80e7f5aa1a967c99b2a3c3604d8541f7', got
+                  Path(sys.argv[2]).write_bytes(raw)
+                  found = True
+                  break
+          assert found, 'libvulkan_freedreno.dylib not found in addon'
+          print('PASS: extracted verified iOS 16.0 libvulkan_freedreno.dylib')
+          PY
+          codesign --remove-signature unixnu/build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+      - name: Prepare toolchain and apply iOS 16.7.16 (20H392) AdrenoMetal patch
+        working-directory: unixnu
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos --show-sdk-path
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+          git -C drivers/AdrenoMetal apply "$GITHUB_WORKSPACE/recipe/adreno-metal-ios16-20h392.patch"
+          ln -s GopFramebuffer drivers/NativeMobileDisplay
+          test -f drivers/NativeMobileDisplay/NativeGOPWire.h
+          brew install shaderc spirv-tools llvm
+          printf '%s\n' "$(brew --prefix llvm)/bin" "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+      - name: Fetch pinned Mesa headers and metal2vulkan translator
+        working-directory: unixnu
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+
+          def checkout(path, origin, revision, mirror=None):
+              path.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', 'init', '-q', path], check=True)
+              command = ['git', '-C', path, 'fetch', '--depth=1']
+              first = subprocess.run([*command, origin, revision])
+              if first.returncode:
+                  if mirror is None:
+                      first.check_returncode()
+                  subprocess.run([*command, mirror, revision], check=True)
+              subprocess.run(['git', '-C', path, 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+
+          mesa = json.loads(Path('scripts/data/adreno-compiler-inputs.json').read_text())
+          checkout(Path('.cache/mesa-work'), mesa['mesa']['mirror'], mesa['mesa']['commit'], mesa['mesa']['repository'])
+          bridge = json.loads(Path('scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(Path('.cache/gpu-reference/metal2vulkan'), bridge['repository'], bridge['commit'])
+          PY
+      - name: Build clean iOS 16.0 NativeAdrenoMetal bundle with 20H392 ABI + uchar3 fixes
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(rel, old, new):
+              p = Path(rel)
+              data = p.read_text()
+              assert data.count(old) == 1, f'Expected 1 match in {rel}: {old!r}'
+              p.write_text(data.replace(old, new))
+
+          replace_once('scripts/build-adreno-metal-bridge.py', "IPHONEOS_DEPLOYMENT_TARGET='17.0'", "IPHONEOS_DEPLOYMENT_TARGET='16.0'")
+          replace_once('scripts/build-adreno-metal-plugin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
+          replace_once('scripts/build-adreno-metal-plugin.py', "MinimumOSVersion='17.0'", "MinimumOSVersion='16.0'")
+          replace_once('scripts/build-adreno-metal-plugin.py', "subprocess.run(['python3', ROOT / 'scripts/gen-turnip-replay.py'], check=True)\n", '')
+          PY
+          python3 scripts/build-adreno-metal-plugin.py
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/NativeAdrenoMetal | grep -A 4 LC_BUILD_VERSION
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib | grep -A 4 LC_BUILD_VERSION
+          codesign --verify --strict --deep --verbose=4 build/adreno-metal-plugin/NativeAdrenoMetal.bundle
+          python3 scripts/make-gpu-addon.py --publish --clients CollectionsPoster,AegirPoster,Preferences,iconservicesagent build/gpuaddon-ios16.bin
+          mkdir -p "$GITHUB_WORKSPACE/metal-out"
+          cp build/gpuaddon-ios16.bin "$GITHUB_WORKSPACE/metal-out/gpuaddon-ios16.bin"
+          cp build/adreno-metal-plugin/trust.json "$GITHUB_WORKSPACE/metal-out/trust.json"
+          ls -lh "$GITHUB_WORKSPACE/metal-out/"
+          cat "$GITHUB_WORKSPACE/metal-out/trust.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify patched metal2vulkan compiles real 20H392 QuartzCore shaders (uchar3 + spirv-val)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 recipe/scripts/verify_20h392_qc_shaders.py --unixnu "$PWD/unixnu"
+      - name: Upload iOS 16 Metal addon and trust record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-adreno-metal-ios16-r210-v2
+          path: |
+            metal-out/gpuaddon-ios16.bin
+            metal-out/trust.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload compiler diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-adreno-metal-ios16-r210-v2-logs
+          path: |
+            unixnu/build/adreno-metal-bridge/build-ios.log
+          if-no-files-found: ignore
+          retention-days: 2
+
   data-seed-20h392-gpu:
+    needs: metal-ios16
     runs-on: macos-15
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Download verified iOS 16 Metal addon from run 46460881659
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p metal-in
-          gh run download 46460881659 --repo "${{ github.repository }}" --name native-adreno-metal-ios16-r210 --dir metal-in
-          find metal-in -maxdepth 3 -ls
-          ADDON="$(find metal-in -name gpuaddon-ios16.bin -print -quit)"
-          TRUST="$(find metal-in -name trust.json -print -quit)"
-          test -f "$ADDON"
-          test -f "$TRUST"
-          echo "8bd56b0944d25877e5375f467daceda8b634b2fa5a5d8c5ffdad97515ce23373  $ADDON" | shasum -a 256 -c -
-          echo "c1685bd8237b803032086a1920a9de44b1b593d3c2aaff8efb08ea13da552b85  $TRUST" | shasum -a 256 -c -
-          echo "ADDON_PATH=$PWD/$ADDON" >> "$GITHUB_ENV"
-          echo "TRUST_PATH=$PWD/$TRUST" >> "$GITHUB_ENV"
+      - name: Download built iOS 16 Metal addon
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-adreno-metal-ios16-r210-v2
+          path: metal-in
       - name: Read pinned UniXNU image and packing helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -65,11 +198,14 @@ jobs:
         run: |
           set -euo pipefail
           sw_vers
+          ls -lh metal-in/
+          ADDON="$(find metal-in -name gpuaddon-ios16.bin -print -quit)"
+          TRUST="$(find metal-in -name trust.json -print -quit)"
           sudo "$(command -v python3)" scripts/build_data_seed_20h392_r210.py \
             --unixnu "$PWD/unixnu" \
             --darwinboot "$PWD/darwinboot" \
-            --gpu-addon "$ADDON_PATH" \
-            --trust-json "$TRUST_PATH" \
+            --gpu-addon "$ADDON" \
+            --trust-json "$TRUST" \
             --output "$PWD/output"
           ls -lh output/
           cat output/seed.json >> "$GITHUB_STEP_SUMMARY"

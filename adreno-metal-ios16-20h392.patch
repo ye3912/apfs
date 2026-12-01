@@ -1,0 +1,149 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 1e8f18d..f42532c 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -14,6 +14,7 @@
+ #include <pwd.h>
+ #include <mach/mach.h>
+ #include <objc/message.h>
++#include <sys/sysctl.h>
+ #include "NativeAdrenoUserTest.h"
+ #include "NativeMetalBridgePhase.h"
+ #include "CacheExport.h"
+@@ -109,6 +110,13 @@ static void markSample(Gpu &gpu, const DisplaySample &x, unsigned base) {
+     gpu.mark((base + 0x2000) | (x.mode << 4) | x.behaviour);     // mode colour field, ICC/other behaviour bytes
+ }
+ static void reportDisplayState(Gpu &gpu) {
++    static int is21H461 = -1;
++    if (is21H461 < 0) {
++        char osver[32] = {};
++        size_t len = sizeof osver;
++        is21H461 = (sysctlbyname("kern.osversion", osver, &len, nullptr, 0) == 0 && strcmp(osver, "21H461") == 0) ? 1 : 0;
++    }
++    if (!is21H461) return;
+     ++gReports;
+     static DisplaySample before;
+     static bool changed;
+@@ -211,6 +219,13 @@ static id clientDevice(unsigned port) {
+     }
+     return device;
+ }
++static Gpu *gBackboardGpu;
++static void backboardProblem(const char *problem) {
++    if (!gBackboardGpu) return;
++    char text[64];
++    snprintf(text, sizeof text, "BBP %.58s", problem ? problem : "");
++    streamText(*gBackboardGpu, text);
++}
+ static id deviceForPort(unsigned port) {
+     static id device;
+     static bool tried;
+@@ -264,8 +279,9 @@ static id deviceForPort(unsigned port) {
+         }
+         // The render server compresses its framebuffer (an Apple/AGX layout this GPU does not write) unless told not to; the display driver takes plain rows.
+         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+-        // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums.
+-        setenv("METAL2VULKAN_LOG_PIPELINES", "1", 0);
++        // Match UniXNU upstream: avoid joining a SPIR-V logging worker during startup.
++        unsetenv("METAL2VULKAN_LOG_PIPELINES");
++        CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         char candidates[5][512] = {};
+@@ -309,6 +325,12 @@ static id deviceForPort(unsigned port) {
+             return nil;
+         }
+         gpu->mark(0x6802);
++        gBackboardGpu = gpu;
++        native_bridge_metal_problem_hook = backboardProblem;
++        {
++            char problem[200] = {};
++            if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) backboardProblem(problem);
++        }
+         // The status line (GPU8) every ten seconds, and the display hand-off client on its own thread: both only read or serve, neither is the discovery's.
+         pthread_t monitor, scanout;
+         pthread_attr_t attributes;
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 09175ef..4c342eb 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -554,20 +554,25 @@ static bool methodABI(id object,SEL selector,const char *encoding) {
+  Method method=class_getInstanceMethod(object_getClass(object),selector);
+  return method && !strcmp(method_getTypeEncoding(method),encoding);
+ }
+-// Bytes of a function constant of MTLDataType `type` (scalars and 2/4-wide vectors; 3-wide vectors are not qualified).
++// Packed bytes of a function constant of MTLDataType `type` (scalars and 2/3/4-wide vectors; matches NativeMetalObjects.rs).
++// iOS 16.7.16 (20H392) QuartzCore passes fc_color_opcodes0/1 as MTLDataTypeUChar3 (51, 3 packed bytes).
+ static uint64_t constantBytes(uint64_t type) {
+  switch(type) {
+   case 3:case 29:case 33:return 4;
+   case 4:case 30:case 34:return 8;
++  case 5:case 31:case 35:return 12;
+   case 6:case 32:case 36:return 16;
+-  case 16:case 37:case 41:return 2;
+-  case 17:case 38:case 42:return 4;
+-  case 19:case 40:case 44:return 8;
++  case 16:case 37:case 41:case 121:return 2;
++  case 17:case 38:case 42:case 122:return 4;
++  case 18:case 39:case 43:case 123:return 6;
++  case 19:case 40:case 44:case 124:return 8;
+   case 45:case 49:case 53:return 1;
+   case 46:case 50:case 54:return 2;
++  case 47:case 51:case 55:return 3;
+   case 48:case 52:case 56:return 4;
+   case 81:case 85:return 8;
+   case 82:case 86:return 16;
++  case 83:case 87:return 24;
+   case 84:case 88:return 32;
+   default:return 0;
+  }
+@@ -577,6 +582,7 @@ static std::string quartzCoreCallers();
+ - (void)dealloc {nmb_library_release(_handle);}
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
+  if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
++  noteProblem([NSString stringWithFormat:@"specialized function %@: unqualified function constant values",name]);
+   if(error)*error=nbError(@"unqualified function constant values");return nil;
+  }
+  MTLFunctionConstantValues *snapshot=[values copy];
+@@ -585,11 +591,16 @@ static std::string quartzCoreCallers();
+  for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
+   if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
+      !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
++   noteProblem([NSString stringWithFormat:@"specialized function %@: unqualified constant value ABI",name]);
+    if(error)*error=nbError(@"unqualified constant value ABI");return nil;
+   }
+   id<NBOriginalConstantValue> v=value;
+   const uint64_t bytes=constantBytes(v.dataType);
+-  if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
++  if(!bytes || !v.data){
++   NSString *why=[NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType];
++   noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,why]);
++   if(error)*error=nbError(why);return nil;
++  }
+   constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
+  }
+  std::string text;
+@@ -1343,8 +1354,9 @@ static std::string quartzCoreCallers() {
+  if(header) {
+   const uintptr_t options=header+(0x1f491b3c5ull-0x189429000ull);
+   Dl_info info{};
+-  if(dladdr((void *)options,&info) && info.dli_fname && strstr(info.dli_fname,"/QuartzCore") && (uintptr_t)info.dli_fbase==header) {
+-   const volatile uint8_t *b=(const volatile uint8_t *)options;
++  uint8_t b[3]={};vm_size_t got=0;
++  if(dladdr((void *)options,&info) && info.dli_fname && strstr(info.dli_fname,"/QuartzCore") && (uintptr_t)info.dli_fbase==header &&
++     vm_read_overwrite(mach_task_self(),options,sizeof b,(vm_address_t)b,&got)==KERN_SUCCESS && got==sizeof b) {
+    snprintf(item,sizeof item," dbg=%u%u%u",b[0],b[1],b[2]);out+=item;
+   } else out+=" dbg=?";
+  }
+@@ -1858,8 +1870,9 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  if(getenv("NMB_DEVICE_BASE_NSOBJECT"))base=[NSObject class];
+ #endif
+ #if TARGET_OS_IPHONE
+- // The target's base class ABI (iPadOS 17.7.11): the dynamic subclass adds no instance variables.
+- if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}
++ // Verified base class ABI sizes: 528 on iOS 16.7.16 (20H392), 536 on iPadOS 17.7.11 (21H461).
++ const size_t baseSize=base?class_getInstanceSize(base):0;
++ if(baseSize!=528 && baseSize!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI (%zu)",baseSize);nmb_device_release(gDevice);gDevice=nullptr;return nil;}
+ #endif
+  if(!base)base=[NSObject class];
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
