@@ -165,7 +165,7 @@ diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
 index 09175ef..1b5ed1b 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -480,19 +480,61 @@ NB_RESOURCE_SPI
+@@ -480,19 +480,59 @@ NB_RESOURCE_SPI
  // owners keep the mapping live through this phase. Maintain each exact CPU
  // range once; no address identity or decision is carried into another phase
  // or command, and distinct/partially overlapping ranges retain their calls.
@@ -174,10 +174,8 @@ index 09175ef..1b5ed1b 100644
 +static void cleanDcachePoC(uintptr_t start,size_t bytes) {
 +#if defined(__aarch64__)
 + if(!start || !bytes)return;
-+ uint64_t ctr=0;
-+ __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-+ const size_t line=(size_t)4u<<((ctr>>16)&15u);
-+ if(line<16 || line>4096)return;
++ /* XNU SCTLR_EL1 sets UCI=1 (allows EL0 dc cvac) and UCT=0 (traps mrs ctr_el0). */
++ constexpr size_t line=64u;
 + const uintptr_t aligned=start&~(line-1u);
 + const uintptr_t end=start+bytes;
 + if(end<aligned)return;
@@ -237,7 +235,7 @@ index 09175ef..1b5ed1b 100644
   }
  }
  static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
-@@ -554,20 +596,25 @@ static bool methodABI(id object,SEL selector,const char *encoding) {
+@@ -554,20 +594,25 @@ static bool methodABI(id object,SEL selector,const char *encoding) {
   Method method=class_getInstanceMethod(object_getClass(object),selector);
   return method && !strcmp(method_getTypeEncoding(method),encoding);
  }
@@ -267,7 +265,7 @@ index 09175ef..1b5ed1b 100644
    case 84:case 88:return 32;
    default:return 0;
   }
-@@ -577,6 +624,7 @@ static std::string quartzCoreCallers();
+@@ -577,6 +622,7 @@ static std::string quartzCoreCallers();
  - (void)dealloc {nmb_library_release(_handle);}
  - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
   if(!name || !values || !methodABI(values,@selector(newIndexedConstantArray),"@16@0:8") || !methodABI(values,@selector(newNamedConstantArray),"@16@0:8")) {
@@ -275,7 +273,7 @@ index 09175ef..1b5ed1b 100644
    if(error)*error=nbError(@"unqualified function constant values");return nil;
   }
   MTLFunctionConstantValues *snapshot=[values copy];
-@@ -585,11 +633,16 @@ static std::string quartzCoreCallers();
+@@ -585,11 +631,16 @@ static std::string quartzCoreCallers();
   for(unsigned group=0;group<2;group++)for(id value in (group?named:indexed)) {
    if(!methodABI(value,@selector(dataType),"Q16@0:8") || !methodABI(value,@selector(data),"^v16@0:8") ||
       !methodABI(value,group?@selector(name):@selector(index),group?"@16@0:8":"Q16@0:8")) {
@@ -301,7 +299,7 @@ index 09175ef..1b5ed1b 100644
   // Actual GPU completion (or a local refusal that never submitted) is the
   // release point. A retained completed command must not pin every old frame.
   [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
-@@ -1343,8 +1395,9 @@ static std::string quartzCoreCallers() {
+@@ -1343,8 +1393,9 @@ static std::string quartzCoreCallers() {
   if(header) {
    const uintptr_t options=header+(0x1f491b3c5ull-0x189429000ull);
    Dl_info info{};
