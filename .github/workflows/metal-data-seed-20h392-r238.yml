@@ -110,7 +110,7 @@ jobs:
           cargo +1.98.0 build --release --manifest-path .cache/gpu-reference/metal2vulkan/Cargo.toml -p metal2vulkan --features cli --target-dir build/m2v-cli
           for fn in ngp_scale_bgra4 ngp_scale_bgra; do
             ./build/m2v-cli/release/metal2vulkan "$GITHUB_WORKSPACE/GpuScanoutScale.metallib" "$GITHUB_WORKSPACE/${fn}.spv" \
-              --profile .cache/gpu-reference/metal2vulkan/crates/metal2vulkan-validation/profiles/roadmap-2022.json \
+              --profile .cache/gpu-reference/metal2vulkan/crates/metal2vulkan-validation/profiles/runtime-floor.json \
               --function "$fn" --timeout-ms 60000
             spirv-val "$GITHUB_WORKSPACE/${fn}.spv"
             ls -lh "$GITHUB_WORKSPACE/${fn}.spv"
