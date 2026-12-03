@@ -1,0 +1,246 @@
+name: R238 iOS 16.7.16 Turnip + AdrenoMetal HEAD + PR81 + SharedCache + Scale4 (20H392)
+
+on:
+  push:
+    branches: [codex/ios16-metal-20h392-r238]
+    paths:
+      - .github/workflows/metal-data-seed-20h392-r238.yml
+      - scripts/build_data_seed_20h392_r210.py
+      - adreno-metal-ios16-r238.patch
+      - GpuScanoutScale.metal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ios16-metal-data-seed-20h392-r238
+  cancel-in-progress: true
+
+jobs:
+  metal-ios16-r238:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - name: Check out the recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: recipe
+      - name: Check out pinned UniXNU HEAD (Turnip sysctl/QoS/R2-1 + AdrenoMetal #77/#78/#79/#84)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 137740473de6ce9026484f69eb3c5d1703cf77ee
+          persist-credentials: false
+          path: unixnu
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Prepare toolchain, compile GpuScanoutScale.metallib, and apply r238 AdrenoMetal patch
+        working-directory: unixnu
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos --show-sdk-path
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+          # Compile GpuScanoutScale.metal (ngp_scale_bgra4 + ngp_scale_bgra, zero-div SWAR) -> iOS 16.0 .metallib -> embedded header
+          xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -O2 \
+            -c "$GITHUB_WORKSPACE/recipe/GpuScanoutScale.metal" -o "$GITHUB_WORKSPACE/GpuScanoutScale.air"
+          xcrun -sdk iphoneos metallib "$GITHUB_WORKSPACE/GpuScanoutScale.air" -o "$GITHUB_WORKSPACE/GpuScanoutScale.metallib"
+          ls -lh "$GITHUB_WORKSPACE/GpuScanoutScale.metallib"
+          python3 - "$GITHUB_WORKSPACE/GpuScanoutScale.metallib" drivers/AdrenoMetal/GpuScanoutScaleMetallib.h <<'PY'
+          import sys
+          from pathlib import Path
+          data = Path(sys.argv[1]).read_bytes()
+          assert data[:4] == b'MTLB', f'unexpected magic {data[:4]!r}'
+          rows = []
+          for i in range(0, len(data), 16):
+              rows.append('    ' + ', '.join(f'0x{b:02x}' for b in data[i:i+16]) + ',')
+          out = (
+              '#pragma once\n'
+              '#include <stdint.h>\n'
+              'static const uint8_t kGpuScanoutScaleMetallib[] = {\n'
+              + '\n'.join(rows) + '\n};\n'
+          )
+          Path(sys.argv[2]).write_text(out)
+          print(f'Generated {sys.argv[2]} ({len(data)} bytes)')
+          PY
+          git -C drivers/AdrenoMetal apply "$GITHUB_WORKSPACE/recipe/adreno-metal-ios16-r238.patch"
+          brew install bison flex glslang shaderc spirv-tools llvm
+          printf '%s\n' "$(brew --prefix bison)/bin" "$(brew --prefix flex)/bin" "$(brew --prefix llvm)/bin" "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          python3 -m venv .cache/mesa-venv
+          .cache/mesa-venv/bin/pip install -r scripts/requirements-adreno-compiler.txt
+      - name: Fetch pinned Mesa + apply all 36 Mesa patches + fetch metal2vulkan
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+
+          def checkout(path, origin, revision, mirror=None):
+              path.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', 'init', '-q', path], check=True)
+              command = ['git', '-C', path, 'fetch', '--depth=1']
+              first = subprocess.run([*command, origin, revision])
+              if first.returncode:
+                  if mirror is None:
+                      first.check_returncode()
+                  subprocess.run([*command, mirror, revision], check=True)
+              subprocess.run(['git', '-C', path, 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+
+          mesa = json.loads(Path('scripts/data/adreno-compiler-inputs.json').read_text())
+          source = Path('.cache/mesa-work')
+          checkout(source, mesa['mesa']['mirror'], mesa['mesa']['commit'], mesa['mesa']['repository'])
+          for patch in mesa['patches']:
+              subprocess.run(['git', '-C', source, 'apply', Path(patch).resolve()], check=True)
+          print(f"PASS: applied {len(mesa['patches'])} Mesa patches cleanly")
+          bridge = json.loads(Path('scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          checkout(Path('.cache/gpu-reference/metal2vulkan'), bridge['repository'], bridge['commit'])
+          PY
+      - name: Validate ngp_scale_bgra4 and ngp_scale_bgra with metal2vulkan + spirv-val
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          cargo +1.98.0 build --release --manifest-path .cache/gpu-reference/metal2vulkan/Cargo.toml -p metal2vulkan --features cli --target-dir build/m2v-cli
+          for fn in ngp_scale_bgra4 ngp_scale_bgra; do
+            ./build/m2v-cli/release/metal2vulkan "$GITHUB_WORKSPACE/GpuScanoutScale.metallib" "$GITHUB_WORKSPACE/${fn}.spv" \
+              --profile .cache/gpu-reference/metal2vulkan/crates/metal2vulkan-validation/profiles/roadmap-2022.json \
+              --function "$fn" --timeout-ms 60000
+            spirv-val "$GITHUB_WORKSPACE/${fn}.spv"
+            ls -lh "$GITHUB_WORKSPACE/${fn}.spv"
+            echo "PASS: ${fn} translated cleanly by metal2vulkan and passed spirv-val!"
+          done
+      - name: Target iOS 16.0 and build Turnip + NativeAdrenoMetal (r238)
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(rel, old, new):
+              p = Path(rel)
+              data = p.read_text()
+              assert data.count(old) == 1, f'Expected 1 match in {rel}: {old!r}'
+              p.write_text(data.replace(old, new))
+
+          replace_once('scripts/build-turnip-darwin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
+          replace_once(
+              'scripts/build-turnip-darwin.py',
+              "''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
+              "                                                    'objc_link_args'))",
+              "''.join('%s = %r\n' % (k, flags + (['-D_DARWIN_C_SOURCE'] if 'link' not in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args', 'objc_link_args'))",
+          )
+          replace_once(
+              'scripts/build-adreno-metal-bridge.py',
+              "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
+              "    '0096-consumer-worker-start.patch',",
+              "    '0014-runtime-m65-compact-descriptor-pool-and-slabs.patch',\n"
+              "    '0090-discard-uncommitted-queue-reservations.patch',\n"
+              "    '0091-compressed-unknown-texture-usage.patch',\n"
+              "    '0092-depth-stencil-attachment-read-shadows.patch',\n"
+              "    '0093-opt-in-native-depth-stencil-feedback.patch',\n"
+              "    '0096-consumer-worker-start.patch',",
+          )
+          replace_once(
+              'scripts/build-adreno-metal-bridge.py',
+              "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0'",
+              "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '16.0'",
+          )
+          replace_once('scripts/build-adreno-metal-plugin.py', "'ios': 'arm64-apple-ios17.0'", "'ios': 'arm64-apple-ios16.0'")
+          replace_once('scripts/build-adreno-metal-plugin.py', "'MinimumOSVersion': '27.0' if IOS27 else '17.0'", "'MinimumOSVersion': '27.0' if IOS27 else '16.0'")
+          PY
+          python3 scripts/build-turnip-darwin.py --target ios
+          python3 scripts/build-adreno-metal-plugin.py --no-replay
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/NativeAdrenoMetal | grep -A 4 LC_BUILD_VERSION
+          otool -l build/adreno-metal-plugin/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib | grep -A 4 LC_BUILD_VERSION
+          codesign --verify --strict --deep --verbose=4 build/adreno-metal-plugin/NativeAdrenoMetal.bundle
+          python3 scripts/make-gpu-addon.py --publish --no-daemon build/gpuaddon-ios16.bin
+          mkdir -p "$GITHUB_WORKSPACE/metal-out"
+          cp build/gpuaddon-ios16.bin "$GITHUB_WORKSPACE/metal-out/gpuaddon-ios16.bin"
+          cp build/adreno-metal-plugin/trust.json "$GITHUB_WORKSPACE/metal-out/trust.json"
+          ls -lh "$GITHUB_WORKSPACE/metal-out/"
+          cat "$GITHUB_WORKSPACE/metal-out/trust.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload iOS 16 Metal addon and trust record (r238)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-adreno-metal-ios16-r238
+          path: |
+            metal-out/gpuaddon-ios16.bin
+            metal-out/trust.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload compiler diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-adreno-metal-ios16-r238-logs
+          path: |
+            unixnu/.cache/*mesa*.log
+            unixnu/build/mesa-tu-ios/meson-logs/meson-log.txt
+            unixnu/build/adreno-metal-bridge/build-ios.log
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 2
+
+  data-seed-20h392-gpu-r238:
+    needs: metal-ios16-r238
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download built iOS 16 Metal addon (r238)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-adreno-metal-ios16-r238
+          path: metal-in
+      - name: Read pinned UniXNU image and packing helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 82b847c4ac3f68a57024b3082ffa3a03442defd9
+          path: unixnu
+          persist-credentials: false
+      - name: Read pinned DarwinBoot packer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 3325e352d7df68a9f9ad74832ed94a6acbbd7390
+          path: darwinboot
+          persist-credentials: false
+      - name: Format, populate, stage iOS 16 Metal addon (r238), verify and pack Data
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          ls -lh metal-in/
+          ADDON="$(find metal-in -name gpuaddon-ios16.bin -print -quit)"
+          TRUST="$(find metal-in -name trust.json -print -quit)"
+          sudo "$(command -v python3)" scripts/build_data_seed_20h392_r210.py \
+            --unixnu "$PWD/unixnu" \
+            --darwinboot "$PWD/darwinboot" \
+            --gpu-addon "$ADDON" \
+            --trust-json "$TRUST" \
+            --output "$PWD/output"
+          ls -lh output/
+          cat output/seed.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the generated iOS 16 Metal Data seed (r238)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: apfs-data-20H392-gpu-r238
+          path: |
+            output/data-20H392.dbr
+            output/seed.json
+            output/expected-var-20H392.json
+            output/fsck-apfs.log
+            output/trust.json
+            output/gpuaddon-ios16.bin
+          if-no-files-found: error
+          retention-days: 3
