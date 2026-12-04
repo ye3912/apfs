@@ -131,7 +131,7 @@ index 8c64a98..054307a 100644
      Source sources_[kSources] = {};
      uint64_t uses_ = 0;
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index eb6395a..67112f8 100644
+index eb6395a..3b701b3 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -267,6 +267,7 @@ static id clientDevice(unsigned port) {
@@ -142,21 +142,26 @@ index eb6395a..67112f8 100644
          @try {
              device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
          } @catch (NSException *exception) {
-@@ -334,6 +335,13 @@ static void quartzCoreBundleReport() {
+@@ -334,6 +335,18 @@ static void quartzCoreBundleReport() {
      }
  }
  #endif
 +static Gpu *gBackboardGpu;
 +static void backboardProblem(const char *problem) {
 +    if (!gBackboardGpu) return;
-+    char text[64];
-+    snprintf(text, sizeof text, "BBP %.58s", problem ? problem : "");
-+    streamText(*gBackboardGpu, text);
++    const char *s = problem ? problem : "";
++    const size_t n = strlen(s);
++    for (unsigned part = 0; part < 4 && (part == 0 || part * 55u < n); ++part) {
++        char text[64];
++        snprintf(text, sizeof text, "BBP %u %.55s", part, s + part * 55u);
++        streamText(*gBackboardGpu, text);
++    }
++    gBackboardGpu->mark(0x7fff);
 +}
  static id deviceForPort(unsigned port) {
      static id device;
      static bool tried;
-@@ -388,6 +396,14 @@ static id deviceForPort(unsigned port) {
+@@ -388,6 +401,14 @@ static id deviceForPort(unsigned port) {
          // to static VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT on the same binary.
          if (bootArgSet("m2v-dyn-fb=0")) setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
          else unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
@@ -171,7 +176,7 @@ index eb6395a..67112f8 100644
          // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
          if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
          else unsetenv("METAL2VULKAN_FE_DEDUP");
-@@ -578,7 +594,11 @@ static id deviceForPort(unsigned port) {
+@@ -578,7 +599,11 @@ static id deviceForPort(unsigned port) {
              return device;
          }
  #else
@@ -184,7 +189,7 @@ index eb6395a..67112f8 100644
  #endif
          // The discovery releases the accelerator port when it is done; the monitor and the scanout client keep using it.
          if (void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL)) {
-@@ -688,6 +708,7 @@ static id deviceForPort(unsigned port) {
+@@ -688,6 +713,7 @@ static id deviceForPort(unsigned port) {
          // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums
          // (diag=1).
          unsetenv("METAL2VULKAN_LOG_PIPELINES");
@@ -192,7 +197,7 @@ index eb6395a..67112f8 100644
          CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
          CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
          char candidates[7][512] = {};
-@@ -704,11 +725,9 @@ static id deviceForPort(unsigned port) {
+@@ -704,11 +730,9 @@ static id deviceForPort(unsigned port) {
              strlcat(candidates[4], "/", sizeof candidates[4]);
          }
          strlcpy(candidates[5], sharedShaderCacheDirectory().c_str(), sizeof candidates[5]);
@@ -204,7 +209,7 @@ index eb6395a..67112f8 100644
          static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};
          for (unsigned i : order) {
              if (device) break;
-@@ -730,6 +749,7 @@ static id deviceForPort(unsigned port) {
+@@ -730,6 +754,7 @@ static id deviceForPort(unsigned port) {
              }
              // What the device writes in the system cache's directory is readable by everyone; in any other, by this user alone.
              native_bridge_metal_system_cache(nullptr, nullptr, 0, i == 6);
@@ -212,7 +217,7 @@ index eb6395a..67112f8 100644
              @try {
                  device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
              } @catch (NSException *exception) {
-@@ -745,6 +765,12 @@ static id deviceForPort(unsigned port) {
+@@ -745,6 +770,12 @@ static id deviceForPort(unsigned port) {
              return nil;
          }
          gpu->mark(0x6802);
@@ -225,7 +230,7 @@ index eb6395a..67112f8 100644
          // The display hand-off client on its own thread: it only serves, not the discovery.
          pthread_t scanout;
          pthread_attr_t attributes;
-@@ -780,7 +806,7 @@ static id deviceForPort(unsigned port) {
+@@ -780,7 +811,7 @@ static id deviceForPort(unsigned port) {
          }
          pthread_create(&scanout, &attributes, [](void *arg) -> void * {
              Gpu *g = static_cast<Gpu *>(arg);
@@ -235,7 +240,7 @@ index eb6395a..67112f8 100644
                  bridgephase::serveScanout(*g, device);
              } @catch (NSException *exception) {
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index b0e4293..f146a5e 100644
+index b0e4293..4d56d73 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -1759,20 +1759,60 @@ static constexpr bool kSurfaceFlush=true;
@@ -309,7 +314,23 @@ index b0e4293..f146a5e 100644
   }
   return flushed;
  }
-@@ -5093,7 +5133,7 @@ static char kUserDictionaryKey;
+@@ -2084,6 +2124,15 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
+  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
+  handler(function,error);
+ }
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
++ (void)pipelineLibrary;
++ return [self newFunctionWithName:name constantValues:values error:error];
++}
++- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary
++                     completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
++ (void)pipelineLibrary;
++ [self newFunctionWithName:name constantValues:values completionHandler:handler];
++}
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+ // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
+ - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
+@@ -5093,7 +5142,7 @@ static char kUserDictionaryKey;
   DetailCommandScope commandScope(traceNumber);
   traceThread(3);
   frontStage(traceNumber,self.commitIndex,8);
@@ -318,7 +339,7 @@ index b0e4293..f146a5e 100644
   frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
   if(_dumpAppIndex) {
    if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
-@@ -5473,8 +5513,9 @@ static std::string quartzCoreCallers() {
+@@ -5473,8 +5522,9 @@ static std::string quartzCoreCallers() {
   if(header) {
    const uintptr_t options=header+(0x1f491b3c5ull-0x189429000ull);
    Dl_info info{};
@@ -330,7 +351,66 @@ index b0e4293..f146a5e 100644
     snprintf(item,sizeof item," dbg=%u%u%u",b[0],b[1],b[2]);out+=item;
    } else out+=" dbg=?";
   }
-@@ -7063,7 +7104,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -6019,9 +6069,8 @@ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFun
+ // A refused pipeline's function again with every constant it declares and was not given set to zero (nil: not the reason, or no
+ // library). Counted in gZeroRest.
+ static unsigned gZeroRest;
+-static NBFunction *zeroRestFunction(NBFunction *f) {
+- NSString *why=lastError();
+- if(!f.library || ![why containsString:@"FunctionConstant"])return nil;
++static NBFunction *zeroRestForce(NBFunction *f) {
++ if(!f || !f.library)return nil;
+  NBFunction *rebuilt=(NBFunction *)[f.library nb_newFunctionWithName:f.sourceName?:f.name constantValues:f.constantValues zeroRest:YES error:nil];
+  if(rebuilt) {
+   if(![f.name isEqualToString:rebuilt.name]) {
+@@ -6032,6 +6081,11 @@ static NBFunction *zeroRestFunction(NBFunction *f) {
+  }
+  return rebuilt;
+ }
++static NBFunction *zeroRestFunction(NBFunction *f) {
++ NSString *why=lastError();
++ if(!f || !f.library || ![why containsString:@"FunctionConstant"])return nil;
++ return zeroRestForce(f);
++}
+ // The handles `p` points at live in `linked` and `privateLinked`, which outlive its use.
+ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
+                               std::vector<NmbFunction *> &privateStore,NSError **error) {
+@@ -6596,7 +6650,17 @@ static void reportUnreadableLibrary(NSString *path) {
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && (diagOn() || gPhase1Sh) && nmb_device_runtime_metrics(gDevice,cacheBefore);
+- NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
++ NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++ if(!handle && [lastError() containsString:@"FunctionConstant"]) {
++  NBFunction *rv=zeroRestForce((NBFunction *)d.vertexFunction);
++  NBFunction *rf=d.fragmentFunction?zeroRestForce((NBFunction *)d.fragmentFunction):nil;
++  if(rv || rf) {
++   if(rv)p->vertex=rv.handle;
++   if(rf)p->fragment=rf.handle;
++   handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++  }
++ }
++ gTimePipeline.add(pipelineBegan);
+  // With diagnostics on: which Metal functions the program Turnip just built for this pipeline belongs to (tu_darwin_last_program gives
+  // the vertex and fragment shader hashes of the last program this thread built; the pass records of the frame trace name a pass's
+  // heaviest fragment shader by the same hash). One line per fragment hash, at most 512.
+@@ -6973,6 +7037,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
++#if TARGET_OS_OSX || defined(__arm64e__)
+  const bool renderStderr=diagOn() && nativeIsRenderServer();
+  if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
+   const std::string path=gCacheRoot+"/runtime-stderr.log";
+@@ -6982,6 +7047,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
+   }
+  }
++#endif
+  gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
+  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
+  if(diagOn() && loader) {
+@@ -7063,7 +7129,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  #if defined(__arm64e__)
   if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
  #else
