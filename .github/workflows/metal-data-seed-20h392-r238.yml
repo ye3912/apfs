@@ -108,6 +108,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
+          import subprocess
+          import tempfile
           from pathlib import Path
 
           def replace_once(rel, old, new):
@@ -120,6 +123,9 @@ jobs:
           # A650 (a6xx_gen3) natively supports 8-bit PhysicalStorageBuffer loads/stores (ldg.u8 / stg.u8 in ir3_a6xx.c),
           # which is 100% of metal2vulkan's buffer model (zero bound-SSBO descriptors). Expose KHR_8bit_storage +
           # storageBuffer8BitAccess while keeping props.storage_8bit untouched (preserves tu_descriptor_set.cc invariant).
+          # Record the diff as a Mesa patch in scripts/data/adreno-compiler-inputs.json so validate_recorded_patches passes.
+          tu_dev = Path('.cache/mesa-work/src/freedreno/vulkan/tu_device.cc')
+          tu_before = tu_dev.read_bytes()
           replace_once(
               '.cache/mesa-work/src/freedreno/vulkan/tu_device.cc',
               '      .KHR_8bit_storage = device->info->props.storage_8bit,\n',
@@ -130,6 +136,32 @@ jobs:
               '   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;\n',
               '   features->storageBuffer8BitAccess             = true;\n',
           )
+          tu_after = tu_dev.read_bytes()
+          with tempfile.TemporaryDirectory(prefix='a650-8bit-patch-') as td:
+              t = Path(td)
+              subprocess.run(['git', 'init', '-q', str(t)], check=True)
+              dst = t / 'src/freedreno/vulkan/tu_device.cc'
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              dst.write_bytes(tu_before)
+              subprocess.run(['git', '-C', str(t), 'add', 'src/freedreno/vulkan/tu_device.cc'], check=True)
+              subprocess.run(
+                  ['git', '-C', str(t), '-c', 'user.name=ci', '-c', 'user.email=ci@local', 'commit', '-q', '-m', 'base'],
+                  check=True,
+              )
+              dst.write_bytes(tu_after)
+              patch_bytes = subprocess.check_output(
+                  ['git', '-C', str(t), 'diff', 'HEAD', '--', 'src/freedreno/vulkan/tu_device.cc']
+              )
+          assert patch_bytes.startswith(b'diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc\n')
+          patch_rel = 'patches/mesa/turnip-a650-8bit-storage.patch'
+          Path(patch_rel).write_bytes(patch_bytes)
+          pins_path = Path('scripts/data/adreno-compiler-inputs.json')
+          pins = json.loads(pins_path.read_text())
+          if patch_rel not in pins['patches']:
+              pins['patches'].append(patch_rel)
+          pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+          print('PASS: recorded Mesa patch', patch_rel)
+          print(patch_bytes.decode())
           replace_once(
               'scripts/build-turnip-darwin.py',
               "''.join('%s = %r\\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
