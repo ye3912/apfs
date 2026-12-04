@@ -177,7 +177,8 @@ jobs:
               "    '0091-compressed-unknown-texture-usage.patch',\n"
               "    '0092-depth-stencil-attachment-read-shadows.patch',\n"
               "    '0093-opt-in-native-depth-stencil-feedback.patch',\n"
-              "    '0096-consumer-worker-start.patch',",
+              "    '0096-consumer-worker-start.patch',\n"
+              "    '0097-translator-rgb9e5-half-output.patch',",
           )
           replace_once(
               'scripts/build-adreno-metal-bridge.py',

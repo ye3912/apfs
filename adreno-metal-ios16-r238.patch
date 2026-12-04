@@ -131,7 +131,7 @@ index 8c64a98..054307a 100644
      Source sources_[kSources] = {};
      uint64_t uses_ = 0;
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index eb6395a..3b701b3 100644
+index eb6395a..63a8437 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -267,6 +267,7 @@ static id clientDevice(unsigned port) {
@@ -151,7 +151,7 @@ index eb6395a..3b701b3 100644
 +    if (!gBackboardGpu) return;
 +    const char *s = problem ? problem : "";
 +    const size_t n = strlen(s);
-+    for (unsigned part = 0; part < 4 && (part == 0 || part * 55u < n); ++part) {
++    for (unsigned part = 0; part < 6 && (part == 0 || part * 55u < n); ++part) {
 +        char text[64];
 +        snprintf(text, sizeof text, "BBP %u %.55s", part, s + part * 55u);
 +        streamText(*gBackboardGpu, text);
@@ -1768,3 +1768,34 @@ index 0000000..cf79c66
 +     let mut image_usage = plan.usage;
 +     if attachment_reads {
 +         image_usage |= vk::ImageUsageFlags::SAMPLED;
+diff --git a/bridge/patches/0097-translator-rgb9e5-half-output.patch b/bridge/patches/0097-translator-rgb9e5-half-output.patch
+new file mode 100644
+index 0000000..4755fe7
+--- /dev/null
++++ b/bridge/patches/0097-translator-rgb9e5-half-output.patch
+@@ -0,0 +1,25 @@
++diff --git a/crates/metal2vulkan/src/lower/stage_io/word_color.rs b/crates/metal2vulkan/src/lower/stage_io/word_color.rs
++index 265534f..869f50f 100644
++--- a/crates/metal2vulkan/src/lower/stage_io/word_color.rs
+++++ b/crates/metal2vulkan/src/lower/stage_io/word_color.rs
++@@ -22,7 +22,7 @@
++ //! refuses it (`ColorAttachment`).
++ 
++ use crate::air::intrinsics::PackFormat;
++-use crate::error::{Error, Feature, Unsupported};
+++use crate::error::Error;
++ use crate::lower::arith::color_write::half_rounded;
++ use crate::lower::arith::ops::{fsplat, splat, ty};
++ use crate::lower::arith::{pack, FloatFmt, Form, Held};
++@@ -58,9 +58,8 @@ pub(super) fn plan(
++     if !matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) {
++         return Ok(None);
++     }
++-    if word == WordAttachment::Rgb9e5 && f.float_fmt() != Some(FloatFmt::F32) {
++-        return Err(Unsupported::not_implemented(Feature::Format).into());
++-    }
+++    // iOS 16 QuartzCore downsample_4_frag_lph writes half4 (already held widened in f32
+++    // containers by FloatFmt::Half) to MTLPixelFormatRGB9E5Float word attachments.
++     cx.families
++         .stage_io
++         .interface
