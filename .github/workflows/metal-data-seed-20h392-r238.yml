@@ -142,6 +142,11 @@ jobs:
           replace_once('scripts/build-adreno-metal-plugin.py', "'ios': 'arm64-apple-ios17.0'", "'ios': 'arm64-apple-ios16.0'")
           replace_once('scripts/build-adreno-metal-plugin.py', "'-Wall', '-Wextra', '-Werror',", "'-Wall', '-Wextra', '-Werror', '-Wno-unguarded-availability-new',")
           replace_once('scripts/build-adreno-metal-plugin.py', "'MinimumOSVersion': '27.0' if IOS27 else '17.0'", "'MinimumOSVersion': '27.0' if IOS27 else '16.0'")
+          replace_once(
+              'scripts/macho-self-bind-weak-imports.py',
+              "if fixups is None:\n    sys.exit(path + ': no chained fixups')",
+              "if fixups is None:\n    print(path + ': no chained fixups (LC_DYLD_INFO_ONLY on iOS 16.0), skipping')\n    sys.exit(0)",
+          )
           PY
           python3 scripts/build-turnip-darwin.py --target ios
           python3 scripts/build-adreno-metal-plugin.py --no-replay
