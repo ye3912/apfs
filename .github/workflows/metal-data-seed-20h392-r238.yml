@@ -117,6 +117,19 @@ jobs:
               p.write_text(data.replace(old, new))
 
           replace_once('scripts/build-turnip-darwin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
+          # A650 (a6xx_gen3) natively supports 8-bit PhysicalStorageBuffer loads/stores (ldg.u8 / stg.u8 in ir3_a6xx.c),
+          # which is 100% of metal2vulkan's buffer model (zero bound-SSBO descriptors). Expose KHR_8bit_storage +
+          # storageBuffer8BitAccess while keeping props.storage_8bit untouched (preserves tu_descriptor_set.cc invariant).
+          replace_once(
+              '.cache/mesa-work/src/freedreno/vulkan/tu_device.cc',
+              '      .KHR_8bit_storage = device->info->props.storage_8bit,\n',
+              '      .KHR_8bit_storage = true,\n',
+          )
+          replace_once(
+              '.cache/mesa-work/src/freedreno/vulkan/tu_device.cc',
+              '   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;\n',
+              '   features->storageBuffer8BitAccess             = true;\n',
+          )
           replace_once(
               'scripts/build-turnip-darwin.py',
               "''.join('%s = %r\\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
