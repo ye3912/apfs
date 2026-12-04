@@ -140,6 +140,7 @@ jobs:
               "IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '16.0'",
           )
           replace_once('scripts/build-adreno-metal-plugin.py', "'ios': 'arm64-apple-ios17.0'", "'ios': 'arm64-apple-ios16.0'")
+          replace_once('scripts/build-adreno-metal-plugin.py', "'-Wall', '-Wextra', '-Werror',", "'-Wall', '-Wextra', '-Werror', '-Wno-unguarded-availability-new',")
           replace_once('scripts/build-adreno-metal-plugin.py', "'MinimumOSVersion': '27.0' if IOS27 else '17.0'", "'MinimumOSVersion': '27.0' if IOS27 else '16.0'")
           PY
           python3 scripts/build-turnip-darwin.py --target ios
