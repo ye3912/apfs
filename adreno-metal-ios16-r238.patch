@@ -131,7 +131,7 @@ index 8c64a98..054307a 100644
      Source sources_[kSources] = {};
      uint64_t uses_ = 0;
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index eb6395a..63a8437 100644
+index eb6395a..23198d7 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -267,6 +267,7 @@ static id clientDevice(unsigned port) {
@@ -151,7 +151,7 @@ index eb6395a..63a8437 100644
 +    if (!gBackboardGpu) return;
 +    const char *s = problem ? problem : "";
 +    const size_t n = strlen(s);
-+    for (unsigned part = 0; part < 6 && (part == 0 || part * 55u < n); ++part) {
++    for (unsigned part = 0; part < 8 && (part == 0 || part * 55u < n); ++part) {
 +        char text[64];
 +        snprintf(text, sizeof text, "BBP %u %.55s", part, s + part * 55u);
 +        streamText(*gBackboardGpu, text);
@@ -224,7 +224,7 @@ index eb6395a..63a8437 100644
 +        gBackboardGpu = gpu;
 +        native_bridge_metal_problem_hook = backboardProblem;
 +        {
-+            char problem[200] = {};
++            char problem[512] = {};
 +            if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) backboardProblem(problem);
 +        }
          // The display hand-off client on its own thread: it only serves, not the discovery.
@@ -240,10 +240,82 @@ index eb6395a..63a8437 100644
                  bridgephase::serveScanout(*g, device);
              } @catch (NSException *exception) {
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index b0e4293..4d56d73 100644
+index b0e4293..fc0b15a 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -1759,20 +1759,60 @@ static constexpr bool kSurfaceFlush=true;
+@@ -658,7 +658,7 @@ extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs) {
+ static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
+ // The process's first problem, kept: a client process has no telemetry table, and its first refusal is usually the cause of the rest.
+-static char gFirstProblem[200];
++static char gFirstProblem[512];
+ // Called once with the first problem, on the thread that hit it: a polling reader missed WidgetRenderer's, which crashed within its first second.
+ void (*native_bridge_metal_problem_hook)(const char *);
+ // Shader priming's thread: its refusals (a vertex function primed without the vertex descriptor its app gives it) are counted, not
+@@ -1260,6 +1260,7 @@ static void waitForResource(id resource);
+ @interface NBTexture : NBObject
+ @property(nonatomic) NmbTexture *handle;
+ @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
++@property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on RGBA16Float (0: none)
+ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+@@ -1503,6 +1504,12 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+ // mode is approximated (the texels it stores, their neighbours' mean between).
+ static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
+ static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
++// metal2vulkan runtime-v2 neither makes ExtendedRange textures (Gap::TextureFormat) nor compiles blended XR10 render
++// pipelines (extended_color.rs:86), whereas iOS 16.7.16 (20H392) QuartzCore on D22AP compiles blended XR10 pipelines
++// (e.g. downsample_4_frag) and aborts backboardd if any returns nil. Carry GPU-owned XR10 textures and render/tile
++// pipelines on RGBA16Float (115), QuartzCore's own extended-range fallback, without reinterpreting raw CPU/IOSurface bytes.
++static bool isXr10Format(uint64_t format) {return format==550 || format==552 || format==554 || format==555 || format==576 || format==577;}
++static uint64_t xr10Carrier(uint64_t format) {(void)format;return 115 /* MTLPixelFormatRGBA16Float */;}
+ struct PvrtcColor {float r,g,b,a;};
+ static int pvrtc45(int v) {return (v<<1)|(v>>3);}
+ static int pvrtc35(int v) {return (v<<2)|(v>>1);}
+@@ -1642,7 +1649,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ }
+ - (void)countUse {if(surfaceUseCmdbufEnabled())return;if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+-- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
++- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:(_xr10?_xr10:_descriptor.format));}
+ - (NSUInteger)width {return _descriptor.width;}
+ - (NSUInteger)height {return _descriptor.height;}
+ - (NSUInteger)depth {return _descriptor.depth;}
+@@ -1675,21 +1682,29 @@ NB_RESOURCE_SPI
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+- return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
++ NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];
++ if(v && origXr10)v.xr10=origXr10;
++ return (id<MTLTexture>)v;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
+  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
+  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];
+- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
++ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
+  return (id<MTLTexture>)v;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
+  const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};
++ const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
++ else if(origXr10)format=(MTLPixelFormat)xr10Carrier(format);
+  NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+- if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}
++ if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}
+  return (id<MTLTexture>)v;
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+@@ -1759,20 +1774,60 @@ static constexpr bool kSurfaceFlush=true;
  #endif
  // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
  static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
@@ -314,7 +386,7 @@ index b0e4293..4d56d73 100644
   }
   return flushed;
  }
-@@ -2084,6 +2124,15 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
+@@ -2084,6 +2139,15 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
   NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
   handler(function,error);
  }
@@ -330,7 +402,7 @@ index b0e4293..4d56d73 100644
  - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
  // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
  - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
-@@ -5093,7 +5142,7 @@ static char kUserDictionaryKey;
+@@ -5093,7 +5157,7 @@ static char kUserDictionaryKey;
   DetailCommandScope commandScope(traceNumber);
   traceThread(3);
   frontStage(traceNumber,self.commitIndex,8);
@@ -339,7 +411,7 @@ index b0e4293..4d56d73 100644
   frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
   if(_dumpAppIndex) {
    if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
-@@ -5473,8 +5522,9 @@ static std::string quartzCoreCallers() {
+@@ -5473,8 +5537,9 @@ static std::string quartzCoreCallers() {
   if(header) {
    const uintptr_t options=header+(0x1f491b3c5ull-0x189429000ull);
    Dl_info info{};
@@ -351,7 +423,33 @@ index b0e4293..4d56d73 100644
     snprintf(item,sizeof item," dbg=%u%u%u",b[0],b[1],b[2]);out+=item;
    } else out+=" dbg=?";
   }
-@@ -6019,9 +6069,8 @@ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFun
+@@ -5583,7 +5648,8 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  const uint64_t fmt=isXr10Format((uint64_t)a.pixelFormat)?xr10Carrier((uint64_t)a.pixelFormat):(uint64_t)a.pixelFormat;
++  p->colors[i]={fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
+@@ -5976,6 +6042,7 @@ static char dvmMemoryReleaseKey;
+ }
+ - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)d offset:(uint64_t)offset {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
+  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
+  // An automatic heap promises its textures no shared memory, only a place: one the heap cannot take is made on its own, so the caller
+  // (Core Image's intermediate images, iconservicesagent, i-33765e1ad) gets a texture instead of nil, which it dereferenced. A placement
+@@ -5997,6 +6064,7 @@ static char dvmMemoryReleaseKey;
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
++ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
+  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
+@@ -6019,9 +6087,8 @@ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFun
  // A refused pipeline's function again with every constant it declares and was not given set to zero (nil: not the reason, or no
  // library). Counted in gZeroRest.
  static unsigned gZeroRest;
@@ -363,7 +461,7 @@ index b0e4293..4d56d73 100644
   NBFunction *rebuilt=(NBFunction *)[f.library nb_newFunctionWithName:f.sourceName?:f.name constantValues:f.constantValues zeroRest:YES error:nil];
   if(rebuilt) {
    if(![f.name isEqualToString:rebuilt.name]) {
-@@ -6032,6 +6081,11 @@ static NBFunction *zeroRestFunction(NBFunction *f) {
+@@ -6032,6 +6099,11 @@ static NBFunction *zeroRestFunction(NBFunction *f) {
   }
   return rebuilt;
  }
@@ -375,7 +473,34 @@ index b0e4293..4d56d73 100644
  // The handles `p` points at live in `linked` and `privateLinked`, which outlive its use.
  static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipelineDescriptor *p,std::vector<NmbFunction *> &linkedStore,
                                std::vector<NmbFunction *> &privateStore,NSError **error) {
-@@ -6596,7 +6650,17 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -6220,8 +6292,8 @@ static void fillBaseLimits(id device);
+ // A descriptor the runtime refuses answers {0, 0}, as Metal answers one it makes no texture of.
+ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;uint64_t answer[2]={0,0};
+- if(textureDescriptor(d,&descriptor)&&!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
+-  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());
++ if(textureDescriptor(d,&descriptor)){if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);if(!nmb_device_heap_texture_size_and_align(gDevice,&descriptor,answer))
++  NBLOG(@"native-metal: heap texture size (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());}
+  if(iconMetalTrace()) {
+   static std::atomic<unsigned> queries{0};
+   if(queries.fetch_add(1)<64)GLOG(@"native-metal: heap query fmt %lu %lux%lu L%lu usage %#lx options %#lx optimized %d -> %#llx@%#llx descriptor %p",
+@@ -6305,6 +6377,7 @@ static void fillBaseLimits(id device);
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ if(isXr10Format(descriptor.format))descriptor.format=xr10Carrier(descriptor.format);
+  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(gLogTextures && textureLogTurn())
+   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
+@@ -6314,6 +6387,7 @@ static void fillBaseLimits(id device);
+  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
++ else if(isXr10Format(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;
+  return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+@@ -6596,7 +6670,17 @@ static void reportUnreadableLibrary(NSString *path) {
   const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
   const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
   uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && (diagOn() || gPhase1Sh) && nmb_device_runtime_metrics(gDevice,cacheBefore);
@@ -394,7 +519,30 @@ index b0e4293..4d56d73 100644
   // With diagnostics on: which Metal functions the program Turnip just built for this pipeline belongs to (tu_darwin_last_program gives
   // the vertex and fragment shader hashes of the last program this thread built; the pass records of the frame trace name a pass's
   // heaviest fragment shader by the same hash). One line per fragment hash, at most 512.
-@@ -6973,6 +7037,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -6630,8 +6714,11 @@ static void reportUnreadableLibrary(NSString *path) {
+  if(!handle) {
+   // The tail of the text (what a client's problem row keeps) names the fragment function, the linked functions given and the compiler's
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+-  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
+-      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
++  MTLRenderPipelineColorAttachmentDescriptor *c0=d.colorAttachments[0],*c1=d.colorAttachments[1];
++  NSString *why=[NSString stringWithFormat:@"frag=%@ c0=%lu:%d:%lx c1=%lu:%d ds=%lu/%lu | %@ | linked %lu stitched %u/%u compiler %s",
++      d.fragmentFunction.name,(unsigned long)c0.pixelFormat,(int)c0.blendingEnabled,(unsigned long)c0.writeMask,
++      (unsigned long)c1.pixelFormat,(int)c1.blendingEnabled,(unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat,
++      lastError(),(unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
+@@ -6652,7 +6739,7 @@ static void reportUnreadableLibrary(NSString *path) {
+  if(!tile){if(error)*error=nbError(@"tile pipeline: foreign or missing tile function");return nil;}
+  NmbTilePipelineDescriptor p={};
+  p.tile=tile.handle;
+- for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;
++ for(unsigned i=0;i<8;i++){const uint64_t f=(uint64_t)d.colorAttachments[i].pixelFormat;p.formats[i]=isXr10Format(f)?xr10Carrier(f):f;}
+  p.samples=singleSample()?1:d.rasterSampleCount;
+  p.threadgroup_matches_tile=d.threadgroupSizeMatchesTileSize;
+  p.max_threads=d.maxTotalThreadsPerThreadgroup;
+@@ -6973,6 +7060,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   if(gPhase1Sh && cache && *cache) scanCacheDirPreOpen(cache,&preCacheFiles,&preCacheBytes);
   gMissing=missing;gInFlight=[NSMutableSet set];
   if(cache && *cache){configureShaderDiskCache(cache);gCacheRoot=cache;}
@@ -402,7 +550,7 @@ index b0e4293..4d56d73 100644
   const bool renderStderr=diagOn() && nativeIsRenderServer();
   if(diagOn() && !gCacheRoot.empty() && (renderStderr || (getenv("NATIVE_METAL_DUMP_CB") && !strcmp(getprogname(),"iconservicesagent")))) {
    const std::string path=gCacheRoot+"/runtime-stderr.log";
-@@ -6982,6 +7047,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -6982,6 +7070,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
     if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
    }
   }
@@ -410,7 +558,7 @@ index b0e4293..4d56d73 100644
   gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
   if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
   if(diagOn() && loader) {
-@@ -7063,7 +7129,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -7063,7 +7152,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  #if defined(__arm64e__)
   if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
  #else
