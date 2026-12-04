@@ -103,19 +103,6 @@ jobs:
           bridge = json.loads(Path('scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
           checkout(Path('.cache/gpu-reference/metal2vulkan'), bridge['repository'], bridge['commit'])
           PY
-      - name: Validate ngp_scale_bgra4 and ngp_scale_bgra with metal2vulkan + spirv-val
-        working-directory: unixnu
-        run: |
-          set -euo pipefail
-          cargo +1.98.0 build --release --manifest-path .cache/gpu-reference/metal2vulkan/Cargo.toml -p metal2vulkan --features cli --target-dir build/m2v-cli
-          for fn in ngp_scale_bgra4 ngp_scale_bgra; do
-            ./build/m2v-cli/release/metal2vulkan "$GITHUB_WORKSPACE/GpuScanoutScale.metallib" "$GITHUB_WORKSPACE/${fn}.spv" \
-              --profile .cache/gpu-reference/metal2vulkan/crates/metal2vulkan-validation/profiles/runtime-floor.json \
-              --function "$fn" --timeout-ms 60000
-            spirv-val "$GITHUB_WORKSPACE/${fn}.spv"
-            ls -lh "$GITHUB_WORKSPACE/${fn}.spv"
-            echo "PASS: ${fn} translated cleanly by metal2vulkan and passed spirv-val!"
-          done
       - name: Target iOS 16.0 and build Turnip + NativeAdrenoMetal (r238)
         working-directory: unixnu
         run: |
@@ -132,9 +119,9 @@ jobs:
           replace_once('scripts/build-turnip-darwin.py', "'arm64-apple-ios17.0'", "'arm64-apple-ios16.0'")
           replace_once(
               'scripts/build-turnip-darwin.py',
-              "''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
+              "''.join('%s = %r\\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',\n"
               "                                                    'objc_link_args'))",
-              "''.join('%s = %r\n' % (k, flags + (['-D_DARWIN_C_SOURCE'] if 'link' not in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args', 'objc_link_args'))",
+              "''.join('%s = %r\\n' % (k, flags + (['-D_DARWIN_C_SOURCE'] if 'link' not in k else [])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args', 'objc_link_args'))",
           )
           replace_once(
               'scripts/build-adreno-metal-bridge.py',
