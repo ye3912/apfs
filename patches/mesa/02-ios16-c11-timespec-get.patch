@@ -1,0 +1,18 @@
+diff --git a/src/c11/time.h b/src/c11/time.h
+index ab3cac83f..39259e595 100644
+--- a/src/c11/time.h
++++ b/src/c11/time.h
+@@ -18,7 +18,12 @@
+ #endif
+ 
+ /* Refer to https://htmlpreview.github.io/?https://icube-forge.unistra.fr/icps/c23-library/-/raw/main/README.html#time_monotonic-time_active-time_thread_active */
+-#if defined(TIME_UTC) && \
++#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && \
++   __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 180000
++/* Avoid direct timespec_get(..., TIME_MONOTONIC) calls synthesized against iOS 18+ SDK headers
++ * when targeting iOS 16/17; route through c23_timespec_get() using clock_gettime(). */
++#define _TIMESPEC_GET_NEED_IMPL
++#elif defined(TIME_UTC) && \
+    defined(TIME_MONOTONIC) && \
+    defined(TIME_ACTIVE) && \
+    defined(TIME_THREAD_ACTIVE) && \

@@ -1,0 +1,22 @@
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 79f491274..147c2b8c8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -224,7 +224,7 @@ get_device_extensions(const struct tu_physical_device *device,
+    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
+ 
+    *ext = (struct vk_device_extension_table) { .table = {
+-      .KHR_8bit_storage = device->info->props.storage_8bit,
++      .KHR_8bit_storage = true,
+       .KHR_16bit_storage = device->info->props.storage_16bit,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+@@ -535,7 +535,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.2 */
+    features->samplerMirrorClampToEdge            = true;
+    features->drawIndirectCount                   = true;
+-   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;
++   features->storageBuffer8BitAccess             = true;
+    features->uniformAndStorageBuffer8BitAccess   = pdevice->info->props.storage_8bit;
+    features->storagePushConstant8                = true;
+    features->shaderBufferInt64Atomics =
