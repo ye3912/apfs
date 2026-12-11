@@ -44,7 +44,7 @@ index 0894a9959..7d1aacf3d 100644
  
     if (creation_feedback) {
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
-index 266c6e043..5bc923e85 100644
+index 266c6e043..78ae65fd9 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
 @@ -12,6 +12,8 @@
@@ -265,7 +265,24 @@ index 266c6e043..5bc923e85 100644
  static void
  link_opts(nir_shader *shader, void *data)
  {
-@@ -4052,6 +4191,23 @@ tu_compile_shaders(struct tu_device *device,
+@@ -3925,8 +4064,16 @@ tu_compile_shaders(struct tu_device *device,
+ {
+    struct ir3_shader_key ir3_key = {};
+    struct tu_shader_info info[MESA_SHADER_STAGES] = {};
++   struct ir3_shader *ir3_shaders[MESA_SHADER_STAGES] = {};
++   bool uploaded[MESA_SHADER_STAGES] = {};
++   bool monolithic = false;
+    VkResult result = VK_SUCCESS;
+    void *mem_ctx = ralloc_context(NULL);
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (shaders[stage])
++         uploaded[stage] = true;
++   }
+ 
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+@@ -4052,6 +4199,16 @@ tu_compile_shaders(struct tu_device *device,
     if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
        ir3_key.tcs_store_primid = true;
  
@@ -273,23 +290,16 @@ index 266c6e043..5bc923e85 100644
 +    * so safe_const_variant only needs to be compiled for stages that ir3_trim_constlen
 +    * actually trims for this stage tuple.
 +    */
-+   const bool monolithic =
++   monolithic =
 +      !(pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
 +      !nir_out &&
 +      (nir[MESA_SHADER_VERTEX] || shaders[MESA_SHADER_VERTEX]) &&
 +      (nir[MESA_SHADER_FRAGMENT] || shaders[MESA_SHADER_FRAGMENT]);
-+   struct ir3_shader *ir3_shaders[MESA_SHADER_STAGES] = {};
-+   bool uploaded[MESA_SHADER_STAGES] = {};
-+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
-+        stage = static_cast<mesa_shader_stage>(stage + 1)) {
-+      if (shaders[stage])
-+         uploaded[stage] = true;
-+   }
 +
     for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
          stage = static_cast<mesa_shader_stage>(stage + 1)) {
        if (!nir[stage] || shaders[stage])
-@@ -4063,35 +4219,82 @@ tu_compile_shaders(struct tu_device *device,
+@@ -4063,35 +4220,82 @@ tu_compile_shaders(struct tu_device *device,
        memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
        shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
  
