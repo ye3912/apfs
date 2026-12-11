@@ -1,0 +1,188 @@
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8bf..27c380ed5 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -172,6 +172,19 @@ disk_cache_type_create(const char *gpu_name,
+ 
+  path_fail:
+ 
++   if (cache_type == DISK_CACHE_MULTI_FILE && disk_cache_enabled()) {
++      const char *ro_dir = os_get_option("MESA_SHADER_CACHE_RO_DIR");
++      struct stat ro_sb;
++      if (ro_dir && ro_dir[0] && stat(ro_dir, &ro_sb) == 0 && S_ISDIR(ro_sb.st_mode)) {
++         const char *sub = cache_dir_name ? cache_dir_name : "mesa_shader_cache";
++         char *ro_full = ralloc_asprintf(cache, "%s/%s", ro_dir, sub);
++         if (ro_full && (!cache->path || strcmp(cache->path, ro_full) != 0))
++            cache->ro_path = ro_full;
++         else
++            ralloc_free(ro_full);
++      }
++   }
++
+    cache->driver_keys_blob_size = cv_size;
+ 
+    /* Create driver id keys */
+@@ -603,10 +616,27 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+    }
+ }
+ 
++static uint32_t dc_lookup_rw_hit;
++static uint32_t dc_lookup_ro_hit;
++static uint32_t dc_lookup_miss;
++
++void
++disk_cache_take_lookup_stats(uint32_t *rw_hit, uint32_t *ro_hit,
++                             uint32_t *miss)
++{
++   if (rw_hit)
++      *rw_hit = __atomic_exchange_n(&dc_lookup_rw_hit, 0u, __ATOMIC_RELAXED);
++   if (ro_hit)
++      *ro_hit = __atomic_exchange_n(&dc_lookup_ro_hit, 0u, __ATOMIC_RELAXED);
++   if (miss)
++      *miss = __atomic_exchange_n(&dc_lookup_miss, 0u, __ATOMIC_RELAXED);
++}
++
+ void *
+ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+ {
+    void *buf = NULL;
++   bool from_ro = false;
+ 
+    if (size)
+       *size = 0;
+@@ -628,6 +658,21 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+       }
+    }
+ 
++   if (!buf && cache->ro_path) {
++      char *ro_file = disk_cache_get_ro_cache_filename(cache->ro_path, key);
++      if (ro_file) {
++         buf = disk_cache_load_item(cache, ro_file, size);
++         from_ro = (buf != NULL);
++      }
++   }
++
++   if (!cache->path_init_failed || cache->ro_path || cache->blob_get_cb || cache->foz_ro_cache) {
++      if (buf)
++         __atomic_fetch_add(from_ro ? &dc_lookup_ro_hit : &dc_lookup_rw_hit, 1u, __ATOMIC_RELAXED);
++      else
++         __atomic_fetch_add(&dc_lookup_miss, 1u, __ATOMIC_RELAXED);
++   }
++
+    if (unlikely(cache->stats.enabled)) {
+       if (buf)
+          p_atomic_inc(&cache->stats.hits);
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b78b..f27ce5630 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -176,6 +176,10 @@ disk_cache_create_custom(const char *gpu_name, const char *driver_id,
+ void
+ disk_cache_destroy(struct disk_cache *cache);
+ 
++void
++disk_cache_take_lookup_stats(uint32_t *rw_hit, uint32_t *ro_hit,
++                             uint32_t *miss);
++
+ /* Wait for all previous disk_cache_put() calls to be processed (used for unit
+  * testing).
+  */
+@@ -340,6 +344,15 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+ {
+ }
+ 
++static inline void
++disk_cache_take_lookup_stats(uint32_t *rw_hit, uint32_t *ro_hit,
++                             uint32_t *miss)
++{
++   if (rw_hit) *rw_hit = 0;
++   if (ro_hit) *ro_hit = 0;
++   if (miss) *miss = 0;
++}
++
+ #endif /* ENABLE_SHADER_CACHE */
+ 
+ #ifdef __cplusplus
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a819b..00d4f02d6 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -120,8 +120,17 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+    /* If the path exists already, then our work is done if it's a
+     * directory, but it's an error if it is not.
+     */
++   static int world_readable = -1;
++   int wr = __atomic_load_n(&world_readable, __ATOMIC_RELAXED);
++   if (wr < 0) {
++      wr = debug_get_bool_option("MESA_DISK_CACHE_WORLD_READABLE", false) ? 1 : 0;
++      __atomic_store_n(&world_readable, wr, __ATOMIC_RELAXED);
++   }
++
+    if (stat(path, &sb) == 0) {
+       if (S_ISDIR(sb.st_mode)) {
++         if (wr && mkdir_if_needed && (sb.st_mode & 0055) != 0055)
++            (void)chmod(path, 0755);
+          return 0;
+       } else {
+          fprintf(stderr, "Cannot use %s for shader cache (not a directory)"
+@@ -133,9 +142,11 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+    if (!mkdir_if_needed)
+       return -1;
+ 
+-   int ret = mkdir(path, 0700);
++   int ret = mkdir(path, wr ? 0755 : 0700);
++   if (ret == 0 && wr)
++      (void)chmod(path, 0755);
+    if (ret == 0 || (ret == -1 && errno == EEXIST))
+-     return 0;
++      return 0;
+ 
+    fprintf(stderr, "Failed to create %s for shader cache (%s)---disabling.\n",
+            path, strerror(errno));
+@@ -769,6 +780,23 @@ disk_cache_get_cache_filename(struct disk_cache *cache, const cache_key key)
+    return filename;
+ }
+ 
++char *
++disk_cache_get_ro_cache_filename(const char *ro_path, const cache_key key)
++{
++   char buf[BLAKE3_HEX_LEN];
++   char *filename;
++
++   if (!ro_path)
++      return NULL;
++
++   _mesa_blake3_format(buf, key);
++   if (asprintf(&filename, "%s/%c%c/%s", ro_path, buf[0],
++                buf[1], buf + 2) == -1)
++      return NULL;
++
++   return filename;
++}
++
+ static bool
+ create_cache_item_header_and_blob(struct disk_cache_put_job *dc_job,
+                                   struct blob *cache_blob)
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f347..d7122ef7e 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -60,6 +60,8 @@ enum disk_cache_type {
+ struct disk_cache {
+    /* The path to the cache directory. */
+    char *path;
++   /* Optional read-only shared multi-file cache directory fallback. */
++   char *ro_path;
+    bool path_init_failed;
+ 
+    /* Thread queue for compressing and writing cache entries to disk */
+@@ -158,6 +160,9 @@ disk_cache_load_item(struct disk_cache *cache, char *filename, size_t *size);
+ char *
+ disk_cache_get_cache_filename(struct disk_cache *cache, const cache_key key);
+ 
++char *
++disk_cache_get_ro_cache_filename(const char *ro_path, const cache_key key);
++
+ bool
+ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job);
+ 

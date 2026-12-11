@@ -1,0 +1,398 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 453255f2c..be37a43c5 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -367,6 +367,10 @@ tu_darwin_set_priority(uint32_t foreground, uint32_t background)
+ /* A note for the kernel's log (NativeAdrenoMethodNote), from the host frontend: kind 1 a render pass, 2 a pipeline made or refused. The
+  * kernel adds the caller's pid. False before the device is open or when the driver refuses it.
+  */
++extern "C" {
++extern uint32_t tu_ir3_stats_dirty;
++void tu_ir3_perf_maybe_flush(bool force);
++}
+ extern "C" __attribute__((visibility("default"))) bool tu_darwin_note(uint32_t kind, const uint32_t *words, uint32_t count);
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_note(uint32_t kind, const uint32_t *words, uint32_t count)
+@@ -2260,6 +2264,8 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+          u_cnd_monotonic_wait(&dev->timeline_cond, &dev->submit_mutex);
+    }
+    rec.sync_wait_us = (uint32_t)((tu_trace_clock_ns() - rec.ns) / 1000);
++   if (__builtin_expect(__atomic_load_n(&tu_ir3_stats_dirty, __ATOMIC_RELAXED) != 0u, 0))
++      tu_ir3_perf_maybe_flush(false);
+ 
+    uint32_t fence = 0;
+    const unsigned total = util_dynarray_num_elements(&submit->commands, NativeAdrenoAbiSubmitBuffer);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 0894a9959..7d1aacf3d 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2113,6 +2113,8 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+ 
+ done:
+ 
++   tu_ir3_perf_maybe_flush(!cache_hit);
++
+    /* Create empty shaders which contain the draw states to initialize
+     * registers for unused shader stages.
+     */
+@@ -5144,6 +5146,7 @@ tu_compute_pipeline_create(VkDevice device,
+       shader = tu_pipeline_cache_insert(cache, shader);
+    }
+ 
++   tu_ir3_perf_maybe_flush(false);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+ 
+    if (creation_feedback) {
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 266c6e043..5bc923e85 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -12,6 +12,8 @@
+ #include "util/blob.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
++#include "util/disk_cache.h"
++#include "util/os_time.h"
+ #include "vk_nir.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -3680,17 +3682,129 @@ tu_lower_nir(struct tu_device *dev,
+       lower_alpha_to_coverage(nir);
+ }
+ 
+-VkResult
+-tu_shader_create(struct tu_device *dev,
+-                 struct tu_shader **shader_out,
+-                 nir_shader *nir,
+-                 const struct tu_shader_key *key,
+-                 const struct tu_shader_info *info,
+-                 const struct ir3_shader_key *ir3_key,
+-                 const void *key_data,
+-                 size_t key_size,
+-                 struct tu_pipeline_layout *layout,
+-                 bool executable_info)
++
++#ifdef __APPLE__
++extern "C" bool tu_darwin_note(uint32_t kind, const uint32_t *words, uint32_t count);
++#endif
++
++static uint32_t tu_ir3_stat_rw_hit;
++static uint32_t tu_ir3_stat_ro_hit;
++static uint32_t tu_ir3_stat_miss;
++static uint32_t tu_ir3_stat_comp_cnt;
++static uint64_t tu_ir3_stat_comp_us_sum;
++static uint32_t tu_ir3_stat_comp_us_max;
++static uint32_t tu_ir3_stat_comp_over16;
++static uint32_t tu_ir3_stat_safe_built;
++static uint32_t tu_ir3_stat_safe_skip;
++static uint64_t tu_ir3_stat_last_flush_ns;
++extern "C" uint32_t tu_ir3_stats_dirty = 0u;
++
++static inline void
++tu_atomic_max_u32(uint32_t *dst, uint32_t val)
++{
++   uint32_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
++   while (val > cur && !__atomic_compare_exchange_n(dst, &cur, val, true,
++                                                    __ATOMIC_RELAXED,
++                                                    __ATOMIC_RELAXED)) {
++   }
++}
++
++static struct ir3_shader_variant *
++tu_ir3_create_variant_timed(struct ir3_shader *ir3_shader,
++                            const struct ir3_shader_key *ir3_key,
++                            bool executable_info,
++                            bool is_safe_variant)
++{
++   const int64_t t0 = os_time_get_nano();
++   struct ir3_shader_variant *v =
++      ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
++   const int64_t t1 = os_time_get_nano();
++   const uint64_t us64 = (t1 > t0) ? (uint64_t)(t1 - t0) / 1000ull : 0ull;
++   const uint32_t us = us64 > 0xffffffffull ? 0xffffffffu : (uint32_t)us64;
++   __atomic_fetch_add(&tu_ir3_stat_comp_cnt, 1u, __ATOMIC_RELAXED);
++   __atomic_fetch_add(&tu_ir3_stat_comp_us_sum, us64, __ATOMIC_RELAXED);
++   tu_atomic_max_u32(&tu_ir3_stat_comp_us_max, us);
++   if (us > 16667u)
++      __atomic_fetch_add(&tu_ir3_stat_comp_over16, 1u, __ATOMIC_RELAXED);
++   if (is_safe_variant)
++      __atomic_fetch_add(&tu_ir3_stat_safe_built, 1u, __ATOMIC_RELAXED);
++   __atomic_store_n(&tu_ir3_stats_dirty, 1u, __ATOMIC_RELEASE);
++   return v;
++}
++
++extern "C" void
++tu_ir3_perf_maybe_flush(bool force)
++{
++#ifdef __APPLE__
++   uint32_t drw = 0u, dro = 0u, dmiss = 0u;
++   disk_cache_take_lookup_stats(&drw, &dro, &dmiss);
++   if (drw) __atomic_fetch_add(&tu_ir3_stat_rw_hit, drw, __ATOMIC_RELAXED);
++   if (dro) __atomic_fetch_add(&tu_ir3_stat_ro_hit, dro, __ATOMIC_RELAXED);
++   if (dmiss) __atomic_fetch_add(&tu_ir3_stat_miss, dmiss, __ATOMIC_RELAXED);
++   if (drw || dro || dmiss)
++      __atomic_store_n(&tu_ir3_stats_dirty, 1u, __ATOMIC_RELEASE);
++
++   if (!__atomic_load_n(&tu_ir3_stats_dirty, __ATOMIC_ACQUIRE))
++      return;
++
++   const uint64_t now = (uint64_t)os_time_get_nano();
++   uint64_t prev = __atomic_load_n(&tu_ir3_stat_last_flush_ns, __ATOMIC_RELAXED);
++   const uint64_t interval = force ? 50000000ull : 200000000ull;
++   if (prev && now >= prev && (now - prev) < interval)
++      return;
++   if (!__atomic_compare_exchange_n(&tu_ir3_stat_last_flush_ns, &prev, now, false,
++                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++      return;
++
++   __atomic_store_n(&tu_ir3_stats_dirty, 0u, __ATOMIC_RELEASE);
++   const uint32_t rw = __atomic_exchange_n(&tu_ir3_stat_rw_hit, 0u, __ATOMIC_RELAXED);
++   const uint32_t ro = __atomic_exchange_n(&tu_ir3_stat_ro_hit, 0u, __ATOMIC_RELAXED);
++   const uint32_t ms = __atomic_exchange_n(&tu_ir3_stat_miss, 0u, __ATOMIC_RELAXED);
++   const uint32_t cc = __atomic_exchange_n(&tu_ir3_stat_comp_cnt, 0u, __ATOMIC_RELAXED);
++   const uint64_t cs = __atomic_exchange_n(&tu_ir3_stat_comp_us_sum, 0ull, __ATOMIC_RELAXED);
++   const uint32_t cm = __atomic_exchange_n(&tu_ir3_stat_comp_us_max, 0u, __ATOMIC_RELAXED);
++   const uint32_t co = __atomic_exchange_n(&tu_ir3_stat_comp_over16, 0u, __ATOMIC_RELAXED);
++   const uint32_t sb = __atomic_exchange_n(&tu_ir3_stat_safe_built, 0u, __ATOMIC_RELAXED);
++   const uint32_t ss = __atomic_exchange_n(&tu_ir3_stat_safe_skip, 0u, __ATOMIC_RELAXED);
++
++   if (!(rw | ro | ms | cc | sb | ss))
++      return;
++
++   const uint32_t words[10] = {
++      rw, ro, ms, cc,
++      (uint32_t)(cs & 0xffffffffull), (uint32_t)(cs >> 32),
++      cm, co, sb, ss,
++   };
++   if (!tu_darwin_note(0x49523331u, words, 10u)) {
++      if (rw) __atomic_fetch_add(&tu_ir3_stat_rw_hit, rw, __ATOMIC_RELAXED);
++      if (ro) __atomic_fetch_add(&tu_ir3_stat_ro_hit, ro, __ATOMIC_RELAXED);
++      if (ms) __atomic_fetch_add(&tu_ir3_stat_miss, ms, __ATOMIC_RELAXED);
++      if (cc) __atomic_fetch_add(&tu_ir3_stat_comp_cnt, cc, __ATOMIC_RELAXED);
++      if (cs) __atomic_fetch_add(&tu_ir3_stat_comp_us_sum, cs, __ATOMIC_RELAXED);
++      if (cm) tu_atomic_max_u32(&tu_ir3_stat_comp_us_max, cm);
++      if (co) __atomic_fetch_add(&tu_ir3_stat_comp_over16, co, __ATOMIC_RELAXED);
++      if (sb) __atomic_fetch_add(&tu_ir3_stat_safe_built, sb, __ATOMIC_RELAXED);
++      if (ss) __atomic_fetch_add(&tu_ir3_stat_safe_skip, ss, __ATOMIC_RELAXED);
++      __atomic_store_n(&tu_ir3_stats_dirty, 1u, __ATOMIC_RELEASE);
++   }
++#else
++   (void)force;
++#endif
++}
++
++static VkResult
++tu_shader_create_impl(struct tu_device *dev,
++                      struct tu_shader **shader_out,
++                      nir_shader *nir,
++                      const struct tu_shader_key *key,
++                      const struct tu_shader_info *info,
++                      const struct ir3_shader_key *ir3_key,
++                      const void *key_data,
++                      size_t key_size,
++                      struct tu_pipeline_layout *layout,
++                      bool executable_info,
++                      bool defer_safe_const,
++                      struct ir3_shader **ir3_shader_out)
+ {
+    struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
+ 
+@@ -3764,18 +3878,20 @@ tu_shader_create(struct tu_device *dev,
+       ir3_shader_from_nir(dev->compiler, nir, &options);
+ 
+    shader->variant =
+-      ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+-
+-   if (ir3_exceeds_safe_constlen(shader->variant)) {
+-      struct ir3_shader_key safe_constlen_key = *ir3_key;
+-      safe_constlen_key.safe_constlen = true;
+-      shader->safe_const_variant =
+-         ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
+-                                   executable_info);
++      tu_ir3_create_variant_timed(ir3_shader, ir3_key, executable_info, false);
++
++   if (!defer_safe_const) {
++      if (shader->variant && ir3_exceeds_safe_constlen(shader->variant)) {
++         struct ir3_shader_key safe_constlen_key = *ir3_key;
++         safe_constlen_key.safe_constlen = true;
++         shader->safe_const_variant =
++            tu_ir3_create_variant_timed(ir3_shader, &safe_constlen_key,
++                                        executable_info, true);
++      }
++      ir3_shader_destroy(ir3_shader);
++      ir3_shader = NULL;
+    }
+ 
+-   ir3_shader_destroy(ir3_shader);
+-
+    shader->view_mask = key->multiview_mask;
+ 
+    switch (shader->variant->type) {
+@@ -3841,6 +3957,12 @@ tu_shader_create(struct tu_device *dev,
+       break;
+    }
+ 
++   if (defer_safe_const) {
++      *ir3_shader_out = ir3_shader;
++      *shader_out = shader;
++      return VK_SUCCESS;
++   }
++
+    VkResult result = tu_upload_shader(dev, shader);
+    if (result != VK_SUCCESS) {
+       vk_free(&dev->vk.alloc, shader);
+@@ -3851,6 +3973,23 @@ tu_shader_create(struct tu_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++tu_shader_create(struct tu_device *dev,
++                 struct tu_shader **shader_out,
++                 nir_shader *nir,
++                 const struct tu_shader_key *key,
++                 const struct tu_shader_info *info,
++                 const struct ir3_shader_key *ir3_key,
++                 const void *key_data,
++                 size_t key_size,
++                 struct tu_pipeline_layout *layout,
++                 bool executable_info)
++{
++   return tu_shader_create_impl(dev, shader_out, nir, key, info, ir3_key,
++                                key_data, key_size, layout, executable_info,
++                                false, NULL);
++}
++
+ static void
+ link_opts(nir_shader *shader, void *data)
+ {
+@@ -4052,6 +4191,23 @@ tu_compile_shaders(struct tu_device *device,
+    if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
+       ir3_key.tcs_store_primid = true;
+ 
++   /* Monolithic graphics pipelines hash every active stage into pipeline_blake3,
++    * so safe_const_variant only needs to be compiled for stages that ir3_trim_constlen
++    * actually trims for this stage tuple.
++    */
++   const bool monolithic =
++      !(pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++      !nir_out &&
++      (nir[MESA_SHADER_VERTEX] || shaders[MESA_SHADER_VERTEX]) &&
++      (nir[MESA_SHADER_FRAGMENT] || shaders[MESA_SHADER_FRAGMENT]);
++   struct ir3_shader *ir3_shaders[MESA_SHADER_STAGES] = {};
++   bool uploaded[MESA_SHADER_STAGES] = {};
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (shaders[stage])
++         uploaded[stage] = true;
++   }
++
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+       if (!nir[stage] || shaders[stage])
+@@ -4063,35 +4219,82 @@ tu_compile_shaders(struct tu_device *device,
+       memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
+       shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
+ 
+-      result = tu_shader_create(device,
+-                                &shaders[stage], nir[stage], &keys[stage],
+-                                &info[stage],
+-                                &ir3_key, shader_blake3, sizeof(shader_blake3),
+-                                layout, !!nir_initial_disasm);
++      result = tu_shader_create_impl(device,
++                                     &shaders[stage], nir[stage], &keys[stage],
++                                     &info[stage],
++                                     &ir3_key, shader_blake3, sizeof(shader_blake3),
++                                     layout, !!nir_initial_disasm,
++                                     monolithic, &ir3_shaders[stage]);
+       if (result != VK_SUCCESS) {
+          goto fail;
+       }
++      if (!monolithic)
++         uploaded[stage] = true;
+ 
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+    }
+ 
++   if (monolithic) {
++      const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {};
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++         variants[stage] = shaders[stage] ? shaders[stage]->variant : NULL;
++      }
++      const uint32_t safe_variants = ir3_trim_constlen(variants, device->compiler);
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++         if (!ir3_shaders[stage])
++            continue;
++         int64_t fin_start = os_time_get_nano();
++         if (shaders[stage]->variant && ir3_exceeds_safe_constlen(shaders[stage]->variant)) {
++            if (safe_variants & (1u << stage)) {
++               struct ir3_shader_key safe_constlen_key = ir3_key;
++               safe_constlen_key.safe_constlen = true;
++               shaders[stage]->safe_const_variant =
++                  tu_ir3_create_variant_timed(ir3_shaders[stage], &safe_constlen_key,
++                                              !!nir_initial_disasm, true);
++            } else {
++               __atomic_fetch_add(&tu_ir3_stat_safe_skip, 1u, __ATOMIC_RELAXED);
++               __atomic_store_n(&tu_ir3_stats_dirty, 1u, __ATOMIC_RELEASE);
++            }
++         }
++         ir3_shader_destroy(ir3_shaders[stage]);
++         ir3_shaders[stage] = NULL;
++         result = tu_upload_shader(device, shaders[stage]);
++         if (result != VK_SUCCESS)
++            goto fail;
++         uploaded[stage] = true;
++         stage_feedbacks[stage].duration += os_time_get_nano() - fin_start;
++      }
++   }
++
+    ralloc_free(mem_ctx);
+ 
+    return VK_SUCCESS;
+ 
+ fail:
+-   ralloc_free(mem_ctx);
+-
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (ir3_shaders[stage])
++         ir3_shader_destroy(ir3_shaders[stage]);
+       if (shaders[stage]) {
+-         tu_shader_destroy(device, shaders[stage]);
++         if (uploaded[stage]) {
++            tu_shader_destroy(device, shaders[stage]);
++         } else {
++            if (shaders[stage]->variant)
++               ralloc_free(const_cast<struct ir3_shader_variant *>(shaders[stage]->variant));
++            if (shaders[stage]->safe_const_variant)
++               ralloc_free(const_cast<struct ir3_shader_variant *>(shaders[stage]->safe_const_variant));
++            vk_free(&device->vk.alloc, shaders[stage]);
++         }
+       }
+       if (nir_out && nir_out[stage]) {
+          ralloc_free(nir_out[stage]);
+       }
+    }
+ 
++   ralloc_free(mem_ctx);
++
+    return result;
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index e729d44d4..8205537d6 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -228,6 +228,11 @@ tu_lower_nir(struct tu_device *dev,
+              const struct ir3_shader_key *ir3_key,
+              struct tu_shader_info *info);
+ 
++extern "C" {
++extern uint32_t tu_ir3_stats_dirty;
++void tu_ir3_perf_maybe_flush(bool force);
++}
++
+ VkResult
+ tu_shader_create(struct tu_device *dev,
+                  struct tu_shader **shader_out,
