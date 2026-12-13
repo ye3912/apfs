@@ -48,12 +48,17 @@ kernel void ngp_scale_bgra4(
     uint dstIdx = gid.y * (b.y >> 2) + gid.x;
 
     if (a.x == a.w && a.y == b.x) {
-        uint s = gid.y * a.z + xBase;
-        dst4[dstIdx] = uint4(
-            src[s]      | 0xff000000u,
-            src[s + 1u] | 0xff000000u,
-            src[s + 2u] | 0xff000000u,
-            src[s + 3u] | 0xff000000u);
+        if ((a.z & 3u) == 0u) {
+            device const uint4 *src4 = (device const uint4 *)src;
+            dst4[dstIdx] = src4[gid.y * (a.z >> 2) + gid.x] | uint4(0xff000000u);
+        } else {
+            uint s = gid.y * a.z + xBase;
+            dst4[dstIdx] = uint4(
+                src[s]      | 0xff000000u,
+                src[s + 1u] | 0xff000000u,
+                src[s + 2u] | 0xff000000u,
+                src[s + 3u] | 0xff000000u);
+        }
         return;
     }
 
