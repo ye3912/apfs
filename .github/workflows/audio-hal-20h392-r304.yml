@@ -1,0 +1,53 @@
+name: R304 ShengAudio HAL Plug-In (20H392 iOS 16.0 arm64)
+
+on:
+  push:
+    branches: [codex/ios16-audio-hal-r304]
+    paths:
+      - .github/workflows/audio-hal-20h392-r304.yml
+      - package/ShengAudioAbi.h
+      - hal/ShengAudioPlugIn.c
+      - hal/Info.plist
+      - scripts/build-sheng-audio-hal.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios16-audio-hal-20h392-r304
+  cancel-in-progress: true
+
+jobs:
+  build-audio-hal:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and 4K ad-hoc sign ShengAudio.driver for arm64-apple-ios16.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          python3 scripts/build-sheng-audio-hal.py "$PWD/out" arm64-apple-ios16.0
+          ls -la out/ out/ShengAudio.driver/ out/ShengAudio.driver/_CodeSignature/
+          otool -l out/ShengAudio.driver/ShengAudio | grep -A 4 LC_BUILD_VERSION
+          nm -gU out/ShengAudio.driver/ShengAudio
+          codesign --display --verbose=4 out/ShengAudio.driver
+          shasum -a 256 out/ShengAudio.driver/ShengAudio out/ShengAudio.driver/Info.plist out/ShengAudio.driver/_CodeSignature/CodeResources out/trust.json > out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+          cat out/trust.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload ShengAudio.driver artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sheng-audio-hal-20h392-r304
+          path: |
+            out/ShengAudio.driver
+            out/trust.json
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 3
