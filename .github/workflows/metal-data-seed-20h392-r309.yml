@@ -6,7 +6,7 @@ on:
     paths:
       - .github/workflows/metal-data-seed-20h392-r309.yml
       - scripts/build_data_seed_20h392_r210.py
-      - adreno-metal-ios16-r309.patch
+      - adreno-metal-ios16-r289.patch
       - GpuScanoutScale.metal
       - patches/mesa/**
   workflow_dispatch:
@@ -69,7 +69,7 @@ jobs:
           Path(sys.argv[2]).write_text(out)
           print(f'Generated {sys.argv[2]} ({len(data)} bytes)')
           PY
-          git -C drivers/AdrenoMetal apply "$GITHUB_WORKSPACE/recipe/adreno-metal-ios16-r309.patch"
+          git -C drivers/AdrenoMetal apply "$GITHUB_WORKSPACE/recipe/adreno-metal-ios16-r289.patch"
           brew install bison flex glslang shaderc spirv-tools llvm
           printf '%s\n' "$(brew --prefix bison)/bin" "$(brew --prefix flex)/bin" "$(brew --prefix llvm)/bin" "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
