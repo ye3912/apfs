@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   metal-ios16-r309:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 75
     steps:
       - name: Check out the recipe
@@ -222,7 +222,7 @@ jobs:
 
   data-seed-20h392-gpu-r309:
     needs: metal-ios16-r309
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
