@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   metal-ios16-r309:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 75
     steps:
       - name: Check out the recipe
@@ -43,6 +43,8 @@ jobs:
         working-directory: unixnu
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
           set -euo pipefail
           xcrun --sdk iphoneos --show-sdk-path
