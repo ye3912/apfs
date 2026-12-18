@@ -1,37 +1,50 @@
 diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index 0f0806b14..ac8703422 100644
+index 0f0806b14..c71efe34c 100644
 --- a/src/freedreno/vulkan/tu_image.cc
 +++ b/src/freedreno/vulkan/tu_image.cc
-@@ -149,6 +149,19 @@ tu_darwin_explicit_linear_exact_height_rt(void)
+@@ -149,6 +149,29 @@ tu_darwin_explicit_linear_exact_height_rt(void)
     return val != 0;
  }
  
-+static bool
-+tu_darwin_small_tile63(void)
++static uint64_t
++tu_darwin_small_tile63_max_px(void)
 +{
-+   static int cached = -1;
-+   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++   static int64_t cached = -1;
++   int64_t val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
 +   if (val < 0) {
 +      const char *env = getenv("TU_SMALL_TILE63");
-+      val = (env && strcmp(env, "0") == 0) ? 0 : 1;
++      if (!env || !env[0]) {
++         val = 65536LL;
++      } else if (strcmp(env, "0") == 0) {
++         val = 0LL;
++      } else if (strcmp(env, "1") == 0) {
++         val = 32768LL;
++      } else {
++         char *end = NULL;
++         long long parsed = strtoll(env, &end, 10);
++         val = (end && end != env && parsed >= 0) ? (int64_t)parsed : 65536LL;
++      }
 +      __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
 +   }
-+   return val != 0;
++   return (uint64_t)val;
 +}
 +
  static bool
  tu_is_r8g8(enum pipe_format format)
  {
-@@ -750,6 +763,24 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -750,6 +773,26 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        ubwc_enabled = false;
     }
  
-+   /* Upstream NativeMetal PR #75: route small (<= 32K px) internal 2D color
-+    * images directly to TILE6_3 instead of UBWC, eliminating per-image 4 KiB
-+    * UBWC flag-buffer BLIT_FILL clears and WFI barriers on UI/blur/glyph RTs.
++   /* Upstream NativeMetal PR #75 (r310): route small (default <= 64K px, covers
++    * iOS 16 1/8-res 140x304 blur & 256x256 UI RTs that fit 12x inside 3 MiB LLCC)
++    * internal 2D color images directly to TILE6_3 instead of UBWC, eliminating
++    * per-image 4 KiB UBWC flag-buffer BLIT_FILL clears and WFI barriers.
 +    * External/IOSurface and explicit-modifier images are completely untouched.
++    * Override threshold at runtime via TU_SMALL_TILE63=<pixels> (0 disables).
 +    */
-+   if (ubwc_enabled && !plane_layouts &&
++   const uint64_t small_tile63_cap = tu_darwin_small_tile63_max_px();
++   if (ubwc_enabled && small_tile63_cap > 0ULL && !plane_layouts &&
 +       image->vk.external_handle_types == 0 &&
 +       modifier == DRM_FORMAT_MOD_INVALID &&
 +       image->vk.image_type == VK_IMAGE_TYPE_2D &&
@@ -39,8 +52,7 @@ index 0f0806b14..ac8703422 100644
 +       image->vk.array_layers == 1 &&
 +       image->vk.extent.depth == 1 &&
 +       !vk_format_is_depth_or_stencil(image->vk.format) &&
-+       (uint64_t)image->vk.extent.width * (uint64_t)image->vk.extent.height <= 32768ULL &&
-+       tu_darwin_small_tile63()) {
++       (uint64_t)image->vk.extent.width * (uint64_t)image->vk.extent.height <= small_tile63_cap) {
 +      ubwc_enabled = false;
 +   }
 +

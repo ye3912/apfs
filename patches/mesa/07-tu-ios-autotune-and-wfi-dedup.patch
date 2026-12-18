@@ -1,0 +1,103 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index f19201115..469fce755 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -94,7 +94,14 @@ enum class tu_autotune::algorithm : uint8_t {
+    PREFER_SYSMEM = 3, /* Always use SYSMEM unless we have strong evidence that GMEM is better. */
+    PREFER_GMEM = 4,   /* Always use GMEM unless we have strong evidence that SYSMEM is better. */
+ 
++#ifdef __APPLE__
++   /* Upstream NativeMetal c546e5d6: iOS 1x CoreAnimation/blur passes run fastest
++    * in SYSMEM+LLCC without VSC binning/GMEM resolves or SAMPLE_PASSED queries;
++    * transient/MSAA/feedback passes still use GMEM. Override via TU_AUTOTUNE_ALGO. */
++   DEFAULT = PREFER_SYSMEM,
++#else
+    DEFAULT = BANDWIDTH, /* Default algorithm, used if no other is specified. */
++#endif
+ };
+ 
+ /* Modifier flags, these modify the behavior of the autotuner in a user-defined way. */
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index 57508f820..10e935967 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -205,6 +205,7 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ 
+    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
+    cs->end = cs->start + size;
++   cs->last_wfi_cur = NULL;
+ 
+    return VK_SUCCESS;
+ }
+@@ -262,6 +263,7 @@ tu_cs_add_entry(struct tu_cs *cs)
+    };
+ 
+    cs->start = cs->cur;
++   cs->last_wfi_cur = NULL;
+ }
+ 
+ /**
+@@ -297,6 +299,7 @@ tu_cs_begin(struct tu_cs *cs)
+ {
+    assert(cs->mode != TU_CS_MODE_SUB_STREAM);
+    assert(tu_cs_is_empty(cs) || cs->status != VK_SUCCESS);
++   cs->last_wfi_cur = NULL;
+ }
+ 
+ /**
+@@ -341,6 +344,7 @@ tu_cs_set_writeable(struct tu_cs *cs, bool writeable)
+       }
+ 
+       cs->writeable = writeable;
++      cs->last_wfi_cur = NULL;
+    }
+ }
+ 
+@@ -461,6 +465,7 @@ tu_cs_end_sub_stream(struct tu_cs *cs, struct tu_cs *sub_cs)
+    };
+ 
+    cs->start = cs->cur;
++   cs->last_wfi_cur = NULL;
+ 
+    return entry;
+ }
+@@ -549,6 +554,7 @@ void
+ tu_cs_reset(struct tu_cs *cs)
+ {
+    cs->status = VK_SUCCESS;
++   cs->last_wfi_cur = NULL;
+ 
+    if (cs->mode == TU_CS_MODE_EXTERNAL) {
+       assert(!cs->read_only.bo_count && !cs->read_write.bo_count &&
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 4c1bef2f8..ae911c53c 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -110,6 +110,7 @@ struct tu_cs
+    uint32_t *cur;
+    uint32_t *reserved_end;
+    uint32_t *end;
++   uint32_t *last_wfi_cur;
+    const char *name;
+ 
+    struct tu_device *device;
+@@ -506,7 +507,11 @@ tu_cs_emit_pkt7(struct tu_cs *cs, uint8_t opcode, uint16_t cnt)
+ static inline void
+ tu_cs_emit_wfi(struct tu_cs *cs)
+ {
++   if (cs->last_wfi_cur && cs->last_wfi_cur == cs->cur && cs->cur > cs->start &&
++       cs->cur[-1] == pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0))
++      return;
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
++   cs->last_wfi_cur = cs->cur;
+ }
+ 
+ static inline void
+@@ -681,6 +686,7 @@ tu_cond_exec_end(struct tu_cs *cs)
+       /* rewind the CS to drop the empty cond reg packet. */
+       cs->cur = cs->cur - 3;
+    }
++   cs->last_wfi_cur = NULL;
+ }
+ 
+ static inline void
